@@ -1,0 +1,15 @@
+[package]
+name = "bayes-knn"
+version = "0.1.0"
+edition = "2024"
+description = "Bayesian multiclass nearest-neighbour classification and anomaly detection"
+license = "MIT"
+authors = ["Stanley E. Lazic"]
+readme = "README.md"
+keywords = ["bayesian", "knn", "classification", "machine-learning", "anomaly-detection"]
+categories = ["science", "algorithms"]
+
+[dependencies]
+rand = "0.9"
+rand_distr = "0.5"
+rayon = "1.11"
