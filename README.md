@@ -56,32 +56,39 @@ bayes-knn = { path = "/path/to/bayes-knn" }
 ## Quick start
 
 ```rust
+use bayes_knn::ndarray::array;
 use bayes_knn::{fit_bayesknn, predict_proba, predict_class, FitOptions};
 
 fn main() -> bayes_knn::Result<()> {
     // Rows are observations; columns are predictors.
-    let x = vec![vec![0.0], vec![0.2], vec![3.8], vec![4.0]];
+    let x = array![[0.0], [0.2], [3.8], [4.0]];
     let y = ["a", "a", "b", "b"];
     let options = FitOptions::builder()
         .k_values([1, 2])
         .nsamples(1_000)
         .seed(42)
         .build()?;
-    let fit = fit_bayesknn(&x, &y, &options)?;
-    let test = vec![vec![0.1], vec![3.9]];
-    let pred = predict_proba(&fit, &test)?;
+    let fit = fit_bayesknn(x.view(), &y, &options)?;
+    let test = array![[0.1], [3.9]];
+    let pred = predict_proba(&fit, test.view())?;
     println!("Classes: {:?}", pred.classes);
     println!("Mean probabilities: {:?}", pred.p_mean);
-    println!("Predictions: {:?}", predict_class(&fit, &test)?.yhat);
+    println!("Predictions: {:?}", predict_class(&fit, test.view())?.yhat);
     println!("{fit}");
     Ok(())
 }
 ```
 
 Standardize predictors or otherwise put them on a common scale **before** fitting.
-Inputs borrow rows through `&[impl AsRef<[f64]>]`: use `Vec<Vec<f64>>`, arrays
-such as `[[0.0], [0.2], [3.8], [4.0]]`, or borrowed row slices. Outputs use
-`Vec<Vec<f64>>`. Labels can be strings, integers, or other types
+Inputs are borrowed `ndarray::ArrayView2<f64>` matrices: pass `x.view()` from
+an owned `Matrix` (an alias for `Array2<f64>`). Sliced, transposed, reversed, and
+broadcast views are supported. Fitting makes one owned, contiguous row-major
+copy; prediction reads query views directly without copying the matrix. The
+crate re-exports `ndarray`, so construction macros and array types are available
+through `bayes_knn::ndarray`. Probability summaries use `Array2<f64>`, probability
+draws use `Array3<f64>`, and anomaly draws use `Array2<f64>`, all in contiguous
+row-major storage. One-dimensional labels, parameter draws, and anomaly summaries
+remain vectors. Labels can be strings, integers, or other types
 implementing `Ord + Clone`; probability columns follow sorted class order.
 Invalid inputs return `Result::Err`.
 
@@ -101,19 +108,19 @@ errors and `..` when destructuring outputs. Result fields remain directly readab
 
 | Function                                | Result                                                   |
 |-----------------------------------------|----------------------------------------------------------|
-| `fit_bayesknn(&x, &y, &options)`        | Fitted model and posterior draws                         |
-| `predict_proba_mean(&fit, &test)`       | `p_mean`, `classes`; no intervals or probability draws |
-| `predict_proba(&fit, &test)`            | `p_mean`, `p_lo`, `p_hi`, `classes`; `p_draws: None` |
-| `predict_proba_with_draws(&fit, &test)`  | Same summaries plus `p_draws: Some(...)` |
-| `predict_class(&fit, &test)`            | `yhat`, `yhat_encoded`, probability summaries, classes   |
+| `fit_bayesknn(x.view(), &y, &options)`        | Fitted model and posterior draws                         |
+| `predict_proba_mean(&fit, test.view())`       | `p_mean`, `classes`; no intervals or probability draws |
+| `predict_proba(&fit, test.view())`            | `p_mean`, `p_lo`, `p_hi`, `classes`; `p_draws: None` |
+| `predict_proba_with_draws(&fit, test.view())`  | Same summaries plus `p_draws: Some(...)` |
+| `predict_class(&fit, test.view())`            | `yhat`, `yhat_encoded`, probability summaries, classes   |
 | `posterior_k_pmf(&fit)`                 | Candidate `k` values and posterior probabilities         |
 | `posterior_beta_summary(&fit)`          | Mean, median, 2.5% and 97.5% quantiles                   |
-| `anomaly_score(&fit, &test, threshold)` | Distance summaries, optional threshold exceedance; `distance_draws: None` |
-| `anomaly_score_with_draws(&fit, &test, threshold)` | Same summaries plus `distance_draws: Some(...)` |
+| `anomaly_score(&fit, test.view(), threshold)` | Distance summaries, optional threshold exceedance; `distance_draws: None` |
+| `anomaly_score_with_draws(&fit, test.view(), threshold)` | Same summaries plus `distance_draws: Some(...)` |
 
-Probability matrices use `[test_row][class]`; when requested, `p_draws` contains
-`[draw][test_row][class]`. When requested, anomaly `distance_draws` contains
-`[draw][test_row]`, in the same order as the fitted chain.
+Probability matrices use `[[test_row, class]]`; when requested, `p_draws` contains
+`[[draw, test_row, class]]`. When requested, anomaly `distance_draws` contains
+`[[draw, test_row]]`, in the same order as the fitted chain.
 Read-only accessors expose the training data, encoded labels, classes, candidates,
 chain, diagnostics, and samples per chain.
 
@@ -148,14 +155,14 @@ Choose the amount of detail you need:
 ```rust
 use bayes_knn::{predict_proba_mean, predict_proba, predict_proba_with_draws};
 
-let means = predict_proba_mean(&fit, &test)?; // Streams means; no interval calculation.
-let summary = predict_proba(&fit, &test)?;   // Means and exact 95% intervals.
+let means = predict_proba_mean(&fit, test.view())?; // Streams means; no interval calculation.
+let summary = predict_proba(&fit, test.view())?;   // Means and exact 95% intervals.
 assert!(summary.p_draws.is_none());
 
 // Opt in only when individual draws are needed, e.g. for joint calculations.
-let full = predict_proba_with_draws(&fit, &test)?;
+let full = predict_proba_with_draws(&fit, test.view())?;
 if let Some(draws) = &full.p_draws {
-    println!("First draw, first test row: {:?}", draws[0][0]);
+    println!("First draw, first probability: {}", draws[[0, 0, 0]]);
 }
 ```
 
@@ -170,7 +177,7 @@ With `S = total_draws`, `T = n_test`, `C = n_classes`, `N = n_train`, and
 | --- | --- |
 | Means only | `O(N + K*C + T*C)` |
 | Summaries or classes with intervals | `O(N + K*C + S*C + T*C)` |
-| Full draws | Adds `O(S*T*C)` storage plus nested-vector overhead |
+| Full draws | Adds `O(S*T*C)` storage |
 
 Neighbour counts and interval draws are prepared one test row at a time. Distance,
 running-count, count-table, and interval buffers are reused across rows. Prediction
@@ -181,19 +188,19 @@ used by the sorted calculation, with no extra workspace.
 Returned matrices still grow with the number of test rows, so batch calls if the
 output itself is too large. The mean-only path skips interval calculation entirely.
 
-`p_draws` is now an `Option<Vec<Matrix>>`; callers that previously accessed a
-full draw vector should use `predict_proba_with_draws` and handle `Some(draws)`.
+`p_draws` is `Option<Array3<f64>>` with shape `(total_draws, n_test, n_classes)`.
+Use `predict_proba_with_draws` and handle `Some(draws)` to access it.
 
 Anomaly scoring also makes retaining draws optional:
 
 ```rust
 use bayes_knn::{anomaly_score, anomaly_score_with_draws};
 
-let summary = anomaly_score(&fit, &test, Some(1.0))?;
+let summary = anomaly_score(&fit, test.view(), Some(1.0))?;
 assert!(summary.distance_draws.is_none());
-let full = anomaly_score_with_draws(&fit, &test, Some(1.0))?;
+let full = anomaly_score_with_draws(&fit, test.view(), Some(1.0))?;
 if let Some(draws) = &full.distance_draws {
-    println!("First distance draw: {:?}", draws[0]);
+    println!("First distance draw: {:?}", draws.row(0));
 }
 ```
 
@@ -205,6 +212,17 @@ Threshold exceedance remains strict (`distance > threshold`). Both anomaly modes
 return identical summaries; retaining draws adds `O(S*T)` memory. Callers that
 previously accessed `distance_draws` should use `anomaly_score_with_draws` and
 handle `Some(draws)`; the field is now `Option<Matrix>`.
+
+## Migrating from nested vectors
+
+Construct predictors with `array![[0.0], [1.0]]` or
+`Matrix::from_shape_vec((n_rows, n_features), values)` and pass `.view()` to fitting
+and prediction. Use `matrix[[row, column]]` for an element, `.row(row)` for a row,
+and `.nrows()` or `.ncols()` for dimensions; `.len()` counts all elements.
+Probability draws use `draws[[draw, row, class]]`, and anomaly draws use
+`draws[[draw, row]]`. `fit.x_train()` returns a borrowed matrix view.
+`Error::RaggedMatrix` has been removed because ndarray enforces rectangular
+shapes at construction; empty and nonfinite inputs still return structured errors.
 
 ## Statistical model and diagnostics
 
@@ -264,7 +282,8 @@ that can represent the largest candidate k:
 
 The default k range uses one byte per count: 87.5% less count-table storage than
 `usize` on a 64-bit platform. Dimensions and narrowing conversions are checked.
-Counts are written directly into `[candidate k][training row][class]` order, so
+Counts use an `Array3` written directly in `(candidate k, training row, class)`
+order, so
 each likelihood evaluation scans a contiguous block. Construction does not
 allocate an intermediate full-width table or transpose. The table is shared
 across sampling chains and released before diagnostics. Prediction continues
@@ -281,6 +300,9 @@ coordinates, validation, priors, burn-in, reproducibility across thread counts,
 diagnostics, and anomaly scores. A seeded sampler test compares the joint
 posterior with independent numerical integration on a small model.
 Prediction tests compare all modes, exact intervals, and retained draw order.
+Layout tests cover transposed, stepped, reversed, and broadcast views, and verify
+that training storage is owned and contiguous. Allocation checks bound the number
+of fitting and prediction allocations independently of the number of rows.
 Quantile selection is checked against full sorting, including ties, constant
 values, small samples, and integer and fractional quantile ranks.
 A peak-allocation regression test checks that summary and class predictions do

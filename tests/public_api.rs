@@ -1,5 +1,6 @@
 //! Exercise the crate as a downstream consumer, without access to internals.
 
+use bayes_knn::ndarray::{Axis, array, s};
 use bayes_knn::{
     BetaPrior, Error, FitOptions, FitOptionsBuilder, GammaPrior, HalfNormal, Matrix, Result,
     anomaly_score, anomaly_score_with_draws, fit_bayesknn, predict_class, predict_proba,
@@ -73,46 +74,78 @@ fn builder_defaults_and_reconfiguration_preserve_settings() -> Result<()> {
 }
 
 #[test]
-fn arrays_vectors_and_borrowed_row_slices_agree() -> Result<()> {
-    let array = [[0.0, 1.0], [0.2, 1.0], [3.8, 2.0], [4.0, 2.0], [99.0, 0.0]];
+fn ndarray_layouts_preserve_fits_predictions_and_anomalies() -> Result<()> {
+    let x = array![[0.0, 1.0], [0.2, 1.0], [3.8, 2.0], [4.0, 2.0]];
     let labels = ["a", "a", "b", "b"];
     let opt = options();
-    let fit = fit_bayesknn(&array[..4], &labels, &opt)?;
-    let owned: Matrix = array[..4].iter().map(|row| row.to_vec()).collect();
-    let borrowed: Vec<&[f64]> = array[..4].iter().map(|row| row.as_slice()).collect();
-    assert_eq!(fit.chain(), fit_bayesknn(&owned, &labels, &opt)?.chain());
-    assert_eq!(fit.chain(), fit_bayesknn(&borrowed, &labels, &opt)?.chain());
-    let stored: &[Vec<f64>] = fit.x_train();
-    assert_eq!(stored, owned);
+    let fit = fit_bayesknn(x.view(), &labels, &opt)?;
+    let transposed = x.t().as_standard_layout().into_owned();
+    let reversed = x.slice(s![..;-1, ..;-1]).to_owned();
+    let mut padded = Matrix::from_elem((8, 4), f64::NAN);
+    padded.slice_mut(s![..;2, ..;2]).assign(&x);
+    for view in [
+        x.view(),
+        transposed.t(),
+        reversed.slice(s![..;-1, ..;-1]),
+        padded.slice(s![..;2, ..;2]),
+    ] {
+        let other = fit_bayesknn(view, &labels, &opt)?;
+        assert_eq!(other.chain(), fit.chain());
+        assert_eq!(other.x_train(), x);
+        assert!(other.x_train().is_standard_layout());
+    }
+    // The fit owns its training data independently of the input lifetime.
+    let mut owned = x.clone();
+    let owned_fit = fit_bayesknn(owned.view(), &labels, &opt)?;
+    owned.fill(99.0);
+    drop(owned);
+    assert_eq!(owned_fit.x_train(), x);
 
-    let query = [[0.1, 1.0], [3.9, 2.0]];
-    let owned_query: Matrix = query.iter().map(|row| row.to_vec()).collect();
-    let borrowed_query: Vec<&[f64]> = query.iter().map(|row| row.as_slice()).collect();
-    let reference = predict_proba_with_draws(&fit, &query)?;
+    let query = array![[0.1, 1.0], [3.9, 2.0], [2.0, 1.5]];
+    let transposed = query.t().as_standard_layout().into_owned();
+    let reversed = query.slice(s![..;-1, ..;-1]).to_owned();
+    let mut padded = Matrix::from_elem((6, 4), f64::NAN);
+    padded.slice_mut(s![..;2, ..;2]).assign(&query);
+    let reference = predict_proba_with_draws(&fit, query.view())?;
+    let anomaly = anomaly_score_with_draws(&fit, query.view(), Some(1.0))?;
+    assert_eq!(reference.p_draws.as_ref().unwrap().dim(), (50, 3, 2));
+    assert_eq!(reference.p_mean.dim(), (3, 2));
+    assert_eq!(anomaly.distance_draws.as_ref().unwrap().dim(), (50, 3));
+    assert!(reference.p_draws.as_ref().unwrap().is_standard_layout());
+    assert!(reference.p_mean.is_standard_layout());
+    for view in [
+        query.view(),
+        transposed.t(),
+        reversed.slice(s![..;-1, ..;-1]),
+        padded.slice(s![..;2, ..;2]),
+    ] {
+        let full = predict_proba_with_draws(&fit, view)?;
+        assert_eq!(full.p_draws, reference.p_draws);
+        let summary = predict_proba(&fit, view)?;
+        assert!(summary.p_draws.is_none());
+        assert_eq!(summary.p_mean, reference.p_mean);
+        assert_eq!(summary.p_lo, reference.p_lo);
+        assert_eq!(summary.p_hi, reference.p_hi);
+        assert_eq!(predict_proba_mean(&fit, view)?.p_mean, reference.p_mean);
+        assert_eq!(
+            predict_class(&fit, view)?.yhat,
+            predict_class(&fit, query.view())?.yhat
+        );
+        let scores = anomaly_score_with_draws(&fit, view, Some(1.0))?;
+        assert_eq!(scores.distance_draws, anomaly.distance_draws);
+        assert_eq!(scores.mean_distance, anomaly.mean_distance);
+        assert_eq!(
+            anomaly_score(&fit, view, Some(1.0))?.p_gt_threshold,
+            anomaly.p_gt_threshold
+        );
+    }
+    // Broadcast views have a zero row stride and need no query copy.
+    let row = query.slice(s![..1, ..]);
+    let broadcast = row.broadcast((3, 2)).unwrap();
+    let copied = broadcast.to_owned();
     assert_eq!(
-        reference.p_draws,
-        predict_proba_with_draws(&fit, &owned_query)?.p_draws
-    );
-    assert_eq!(
-        reference.p_draws,
-        predict_proba_with_draws(&fit, &borrowed_query)?.p_draws
-    );
-    assert_eq!(
-        reference.p_mean,
-        predict_proba_mean(&fit, &borrowed_query)?.p_mean
-    );
-    let summary = predict_proba(&fit, &query)?;
-    assert!(summary.p_draws.is_none());
-    assert_eq!(summary.p_mean, reference.p_mean);
-    assert_eq!(summary.p_lo, reference.p_lo);
-    assert_eq!(summary.p_hi, reference.p_hi);
-    assert_eq!(
-        predict_class(&fit, &query)?.yhat,
-        predict_class(&fit, &borrowed_query)?.yhat
-    );
-    assert_eq!(
-        anomaly_score_with_draws(&fit, &query, None)?.distance_draws,
-        anomaly_score_with_draws(&fit, &borrowed_query, None)?.distance_draws
+        predict_proba_with_draws(&fit, broadcast)?.p_draws,
+        predict_proba_with_draws(&fit, copied.view())?.p_draws
     );
     Ok(())
 }
@@ -120,27 +153,21 @@ fn arrays_vectors_and_borrowed_row_slices_agree() -> Result<()> {
 #[test]
 fn input_errors_expose_dimensions_and_locations() -> Result<()> {
     let opt = options();
-    let empty: &[[f64; 1]] = &[];
+    let empty = Matrix::zeros((0, 1));
     assert!(matches!(
-        fit_bayesknn(empty, &[] as &[i32], &opt),
+        fit_bayesknn(empty.view(), &[] as &[i32], &opt),
         Err(Error::EmptyMatrix { input: "Xtrain" })
     ));
     assert!(matches!(
-        fit_bayesknn(&[[1.0]], &[1], &opt),
+        fit_bayesknn(array![[1.0]].view(), &[1], &opt),
         Err(Error::TooFewObservations { actual: 1 })
     ));
-    let ragged = [&[1.0][..], &[2.0, 3.0][..]];
     assert!(matches!(
-        fit_bayesknn(&ragged, &[1, 2], &opt),
-        Err(Error::RaggedMatrix {
-            input: "Xtrain",
-            row: 1,
-            expected: 1,
-            actual: 2
-        })
+        fit_bayesknn(Matrix::zeros((2, 0)).view(), &[1, 2], &opt),
+        Err(Error::EmptyMatrix { input: "Xtrain" })
     ));
     assert!(matches!(
-        fit_bayesknn(&[[1.0], [f64::NAN]], &[1, 2], &opt),
+        fit_bayesknn(array![[1.0], [f64::NAN]].view(), &[1, 2], &opt),
         Err(Error::NonFiniteFeature {
             input: "Xtrain",
             row: 1,
@@ -148,23 +175,27 @@ fn input_errors_expose_dimensions_and_locations() -> Result<()> {
         })
     ));
     assert!(matches!(
-        fit_bayesknn(&[[1.0], [2.0]], &[1], &opt),
+        fit_bayesknn(array![[1.0], [2.0]].view(), &[1], &opt),
         Err(Error::LabelCountMismatch {
             expected: 2,
             actual: 1
         })
     ));
 
-    let fit = fit_bayesknn(&[[0.0], [0.2], [3.8], [4.0]], &[0, 0, 1, 1], &opt)?;
+    let fit = fit_bayesknn(
+        array![[0.0], [0.2], [3.8], [4.0]].view(),
+        &[0, 0, 1, 1],
+        &opt,
+    )?;
     assert!(matches!(
-        predict_proba(&fit, &[[1.0, 2.0]]),
+        predict_proba(&fit, array![[1.0, 2.0]].view()),
         Err(Error::FeatureCountMismatch {
             expected: 1,
             actual: 2
         })
     ));
     assert!(matches!(
-        predict_class(&fit, &[[f64::INFINITY]]),
+        predict_class(&fit, array![[f64::INFINITY]].view()),
         Err(Error::NonFiniteFeature {
             input: "Xtest",
             row: 0,
@@ -172,11 +203,11 @@ fn input_errors_expose_dimensions_and_locations() -> Result<()> {
         })
     ));
     assert!(matches!(
-        anomaly_score(&fit, empty, None),
+        anomaly_score(&fit, empty.view(), None),
         Err(Error::EmptyMatrix { input: "Xtest" })
     ));
     assert!(matches!(
-        anomaly_score(&fit, &[[0.0]], Some(-1.0)),
+        anomaly_score(&fit, array![[0.0]].view(), Some(-1.0)),
         Err(Error::InvalidParameter {
             parameter: "threshold",
             ..
@@ -243,7 +274,7 @@ fn configuration_errors_distinguish_build_time_from_data_dependent_checks() -> R
     ));
 
     let opt = FitOptions::builder().k_values(1..=2).build()?;
-    match fit_bayesknn(&[[0.0], [1.0]], &[0, 1], &opt) {
+    match fit_bayesknn(array![[0.0], [1.0]].view(), &[0, 1], &opt) {
         Err(Error::InvalidKValues { values, n_train }) => {
             assert_eq!(values, [1, 2]);
             assert_eq!(n_train, Some(2));
@@ -282,14 +313,17 @@ fn custom_prior_validation_errors_are_preserved_and_rechecked() -> Result<()> {
         .into_builder()
         .beta_prior(SwitchPrior(disabled.clone()))
         .build()?;
-    let x = [[0.0], [0.2], [3.8], [4.0]];
-    let fit = fit_bayesknn(&x, &[0, 0, 1, 1], &opt)?;
+    let x = array![[0.0], [0.2], [3.8], [4.0]];
+    let fit = fit_bayesknn(x.view(), &[0, 0, 1, 1], &opt)?;
     assert!(fit.chain().beta.iter().all(|b| (1.0..2.0).contains(b)));
     disabled.store(true, Ordering::Relaxed);
     let expected = Error::InvalidPrior {
         reason: "disabled by caller".into(),
     };
-    assert_eq!(fit_bayesknn(&x, &[0, 0, 1, 1], &opt).unwrap_err(), expected);
+    assert_eq!(
+        fit_bayesknn(x.view(), &[0, 0, 1, 1], &opt).unwrap_err(),
+        expected
+    );
     assert_eq!(
         FitOptions::builder()
             .beta_prior(SwitchPrior(disabled))
@@ -340,12 +374,12 @@ fn numerical_and_sampler_failures_have_distinct_variants() -> Result<()> {
             .beta_prior(BadPrior(mode))
             .build()?;
         assert_eq!(
-            fit_bayesknn(&[[0.0], [1.0]], &[0, 1], &opt).unwrap_err(),
+            fit_bayesknn(array![[0.0], [1.0]].view(), &[0, 1], &opt).unwrap_err(),
             expected
         );
     }
     assert!(matches!(
-        fit_bayesknn(&[[-f64::MAX], [f64::MAX]], &[0, 1], &base),
+        fit_bayesknn(array![[-f64::MAX], [f64::MAX]].view(), &[0, 1], &base),
         Err(Error::NumericalOverflow { .. })
     ));
     Ok(())
@@ -355,16 +389,16 @@ fn numerical_and_sampler_failures_have_distinct_variants() -> Result<()> {
 fn probability_modes_agree_across_chains_and_query_batches() -> Result<()> {
     let opt = options().into_builder().nchains(2).build()?;
     let fit = fit_bayesknn(
-        &[[0.0], [0.2], [4.0], [4.2], [8.0], [8.2]],
+        array![[0.0], [0.2], [4.0], [4.2], [8.0], [8.2]].view(),
         &[0, 0, 1, 1, 2, 2],
         &opt,
     )?;
-    let test = [[-1.0], [0.1], [4.1], [8.1], [10.0]];
-    let full = predict_proba_with_draws(&fit, &test)?;
-    let summary = predict_proba(&fit, &test)?;
-    let means = predict_proba_mean(&fit, &test)?;
+    let test = array![[-1.0], [0.1], [4.1], [8.1], [10.0]];
+    let full = predict_proba_with_draws(&fit, test.view())?;
+    let summary = predict_proba(&fit, test.view())?;
+    let means = predict_proba_mean(&fit, test.view())?;
     assert_eq!(
-        full.p_draws.as_ref().unwrap().len(),
+        full.p_draws.as_ref().unwrap().len_of(Axis(0)),
         opt.nsamples() * opt.nchains()
     );
     assert!(summary.p_draws.is_none());
@@ -375,28 +409,32 @@ fn probability_modes_agree_across_chains_and_query_batches() -> Result<()> {
     let mut batch_mean = Vec::new();
     let mut batch_lo = Vec::new();
     let mut batch_hi = Vec::new();
-    for batch in test.chunks(2) {
-        let result = predict_proba(&fit, batch)?;
+    for batch in test.axis_chunks_iter(Axis(0), 2) {
+        let result = predict_proba(&fit, batch.view())?;
         batch_mean.extend(result.p_mean);
         batch_lo.extend(result.p_lo);
         batch_hi.extend(result.p_hi);
     }
-    assert_eq!(batch_mean, full.p_mean);
-    assert_eq!(batch_lo, full.p_lo);
-    assert_eq!(batch_hi, full.p_hi);
+    assert_eq!(batch_mean, full.p_mean.as_slice().unwrap());
+    assert_eq!(batch_lo, full.p_lo.as_slice().unwrap());
+    assert_eq!(batch_hi, full.p_hi.as_slice().unwrap());
     Ok(())
 }
 
 #[test]
 fn anomaly_modes_agree_across_chains_batches_and_errors() -> Result<()> {
     let opt = options().into_builder().nchains(2).build()?;
-    let fit = fit_bayesknn(&[[0.0], [0.0], [2.0], [4.0]], &[0, 0, 1, 1], &opt)?;
-    let query = [[0.0], [0.1], [3.0], [10.0]];
-    let full = anomaly_score_with_draws(&fit, &query, Some(1.0))?;
+    let fit = fit_bayesknn(
+        array![[0.0], [0.0], [2.0], [4.0]].view(),
+        &[0, 0, 1, 1],
+        &opt,
+    )?;
+    let query = array![[0.0], [0.1], [3.0], [10.0]];
+    let full = anomaly_score_with_draws(&fit, query.view(), Some(1.0))?;
     let draws = full.distance_draws.as_ref().unwrap();
-    assert_eq!(draws.len(), opt.nsamples() * opt.nchains());
-    for (i, point) in query.iter().enumerate() {
-        let summary = anomaly_score(&fit, std::slice::from_ref(point), Some(1.0))?;
+    assert_eq!(draws.len_of(Axis(0)), opt.nsamples() * opt.nchains());
+    for (i, point) in query.outer_iter().enumerate() {
+        let summary = anomaly_score(&fit, point.insert_axis(Axis(0)), Some(1.0))?;
         assert!(summary.distance_draws.is_none());
         assert_eq!(summary.mean_distance[0], full.mean_distance[i]);
         assert_eq!(summary.median_distance[0], full.median_distance[i]);
@@ -408,40 +446,43 @@ fn anomaly_modes_agree_across_chains_batches_and_errors() -> Result<()> {
         );
         let mut distances: Vec<_> = fit
             .x_train()
-            .iter()
+            .outer_iter()
             .map(|row| (row[0] - point[0]).abs())
             .collect();
         distances.sort_by(f64::total_cmp);
         for (s, &j) in fit.chain().k_idx.iter().enumerate() {
-            assert_eq!(draws[s][i], distances[fit.k_values()[j] - 1]);
+            assert_eq!(draws[[s, i]], distances[fit.k_values()[j] - 1]);
         }
     }
-    assert!(anomaly_score(&fit, &query, None)?.p_gt_threshold.is_none());
     assert!(
-        anomaly_score_with_draws(&fit, &query, None)?
+        anomaly_score(&fit, query.view(), None)?
+            .p_gt_threshold
+            .is_none()
+    );
+    assert!(
+        anomaly_score_with_draws(&fit, query.view(), None)?
             .p_gt_threshold
             .is_none()
     );
     for threshold in [Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
         assert_eq!(
-            anomaly_score(&fit, &query, threshold).unwrap_err(),
-            anomaly_score_with_draws(&fit, &query, threshold).unwrap_err()
+            anomaly_score(&fit, query.view(), threshold).unwrap_err(),
+            anomaly_score_with_draws(&fit, query.view(), threshold).unwrap_err()
         );
     }
     for invalid in [
-        vec![],
-        vec![vec![]],
-        vec![vec![1.0, 2.0]],
-        vec![vec![1.0], vec![1.0, 2.0]],
-        vec![vec![f64::NAN]],
+        Matrix::zeros((0, 1)),
+        Matrix::zeros((1, 0)),
+        array![[1.0, 2.0]],
+        array![[f64::NAN]],
     ] {
         assert_eq!(
-            anomaly_score(&fit, &invalid, None).unwrap_err(),
-            anomaly_score_with_draws(&fit, &invalid, None).unwrap_err()
+            anomaly_score(&fit, invalid.view(), None).unwrap_err(),
+            anomaly_score_with_draws(&fit, invalid.view(), None).unwrap_err()
         );
     }
     let huge_fit = fit_bayesknn(
-        &[[0.0], [f64::MAX]],
+        array![[0.0], [f64::MAX]].view(),
         &[0, 1],
         &opt.into_builder()
             .k_values([1])
@@ -450,11 +491,11 @@ fn anomaly_modes_agree_across_chains_batches_and_errors() -> Result<()> {
             .build()?,
     )?;
     assert!(matches!(
-        anomaly_score(&huge_fit, &[[-f64::MAX]], None),
+        anomaly_score(&huge_fit, array![[-f64::MAX]].view(), None),
         Err(Error::NumericalOverflow { .. })
     ));
     assert!(matches!(
-        anomaly_score_with_draws(&huge_fit, &[[-f64::MAX]], None),
+        anomaly_score_with_draws(&huge_fit, array![[-f64::MAX]].view(), None),
         Err(Error::NumericalOverflow { .. })
     ));
     Ok(())

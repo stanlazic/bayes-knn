@@ -1,6 +1,7 @@
 //! Regression test for prediction, diagnostic, and fitting heap allocations. This binary
 //! intentionally has one test, so allocation measurements cannot overlap.
 
+use bayes_knn::ndarray::{Axis, array, s};
 // Measure the actual private diagnostic routines without expanding the public API.
 #[allow(dead_code)]
 #[path = "../src/math.rs"]
@@ -11,7 +12,7 @@ mod diagnostic_math;
 mod count_storage;
 
 use bayes_knn::{
-    Error, FitOptions, Result, anomaly_score, anomaly_score_with_draws, fit_bayesknn,
+    Error, FitOptions, Matrix, Result, anomaly_score, anomaly_score_with_draws, fit_bayesknn,
     predict_class, predict_proba, predict_proba_mean, predict_proba_with_draws,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -92,7 +93,7 @@ fn allocation_count<T>(f: impl FnOnce() -> T) -> (T, usize) {
 
 #[test]
 fn summary_memory_does_not_scale_as_draws_times_test_rows() -> bayes_knn::Result<()> {
-    let x = [[0.0], [0.2], [4.0], [4.2], [8.0], [8.2]];
+    let x = array![[0.0], [0.2], [4.0], [4.2], [8.0], [8.2]];
     let labels = [0, 0, 1, 1, 2, 2];
     let options = FitOptions::builder()
         .k_values([1, 2, 3])
@@ -100,37 +101,53 @@ fn summary_memory_does_not_scale_as_draws_times_test_rows() -> bayes_knn::Result
         .discard_initial(100)
         .seed(7)
         .build()?;
-    let fit = fit_bayesknn(&x, &labels, &options)?;
-    let query: Vec<_> = (0..192).map(|i| [i as f64 * 0.05]).collect();
+    let fit = fit_bayesknn(x.view(), &labels, &options)?;
+    let query = Matrix::from_shape_fn((192, 1), |(i, _)| i as f64 * 0.05);
 
-    let (small, small_peak) = peak_bytes(|| predict_proba(&fit, &query[..1]).unwrap());
+    let (small, small_peak) = peak_bytes(|| predict_proba(&fit, query.slice(s![..1, ..])).unwrap());
     drop(small);
-    let (summary, summary_peak) = peak_bytes(|| predict_proba(&fit, &query).unwrap());
+    let ((summary, summary_peak), summary_allocations) =
+        allocation_count(|| peak_bytes(|| predict_proba(&fit, query.view()).unwrap()));
+    assert!(
+        summary_allocations <= 40,
+        "summary allocations: {summary_allocations}"
+    );
     assert!(summary.p_draws.is_none());
     let expected = summary.p_mean;
 
-    let (full, full_peak) = peak_bytes(|| predict_proba_with_draws(&fit, &query).unwrap());
+    let ((full, full_peak), full_allocations) =
+        allocation_count(|| peak_bytes(|| predict_proba_with_draws(&fit, query.view()).unwrap()));
+    assert!(
+        full_allocations <= 40,
+        "full-draw allocations: {full_allocations}"
+    );
     assert_eq!(full.p_mean, expected);
-    assert_eq!(full.p_draws.as_ref().unwrap().len(), 1_024);
+    assert_eq!(full.p_draws.as_ref().unwrap().len_of(Axis(0)), 1_024);
     drop(full);
-    let (classes, class_peak) = peak_bytes(|| predict_class(&fit, &query).unwrap());
+    let (classes, class_peak) = peak_bytes(|| predict_class(&fit, query.view()).unwrap());
     assert_eq!(classes.p_mean, expected);
     drop(classes);
     let ((means, mean_peak), mean_allocations) =
-        allocation_count(|| peak_bytes(|| predict_proba_mean(&fit, &query).unwrap()));
+        allocation_count(|| peak_bytes(|| predict_proba_mean(&fit, query.view()).unwrap()));
     assert_eq!(means.p_mean, expected);
     drop(means);
-    // Output needs one allocation per row. Search/count buffers must not.
+    // Matrix outputs and search/count buffers use a fixed number of allocations.
     assert!(
-        mean_allocations <= query.len() + 64,
+        mean_allocations <= 32,
         "mean allocations: {mean_allocations}"
     );
+    // A strided query must not be materialized into an owned input matrix.
+    let (reversed, reversed_peak) =
+        peak_bytes(|| predict_proba_mean(&fit, query.slice(s![..;-1, ..])).unwrap());
+    assert_eq!(reversed.p_mean, expected.slice(s![..;-1, ..]));
+    assert!(reversed_peak <= mean_peak + 1024);
+    drop(reversed);
 
     let ((anomaly, anomaly_peak), anomaly_allocations) =
-        allocation_count(|| peak_bytes(|| anomaly_score(&fit, &query, Some(1.0)).unwrap()));
+        allocation_count(|| peak_bytes(|| anomaly_score(&fit, query.view(), Some(1.0)).unwrap()));
     assert!(anomaly.distance_draws.is_none());
     let (anomaly_full, anomaly_full_peak) =
-        peak_bytes(|| anomaly_score_with_draws(&fit, &query, Some(1.0)).unwrap());
+        peak_bytes(|| anomaly_score_with_draws(&fit, query.view(), Some(1.0)).unwrap());
     assert_eq!(anomaly.mean_distance, anomaly_full.mean_distance);
     assert_eq!(anomaly.q025_distance, anomaly_full.q025_distance);
     assert_eq!(anomaly.q975_distance, anomaly_full.q975_distance);
@@ -158,24 +175,24 @@ fn summary_memory_does_not_scale_as_draws_times_test_rows() -> bayes_knn::Result
 
     // Quadrupling posterior draws must not increase mean-only working storage.
     let longer_options = options.into_builder().nsamples(4_096).build()?;
-    let longer_fit = fit_bayesknn(&x, &labels, &longer_options)?;
+    let longer_fit = fit_bayesknn(x.view(), &labels, &longer_options)?;
     let (long_means, long_mean_peak) =
-        peak_bytes(|| predict_proba_mean(&longer_fit, &query).unwrap());
+        peak_bytes(|| predict_proba_mean(&longer_fit, query.view()).unwrap());
     assert!(
         long_mean_peak <= mean_peak + 16 * 1024,
         "mean-only {mean_peak}, longer chain {long_mean_peak}"
     );
     drop(long_means);
     let (long_anomaly, long_anomaly_peak) =
-        peak_bytes(|| anomaly_score(&longer_fit, &query, Some(1.0)).unwrap());
+        peak_bytes(|| anomaly_score(&longer_fit, query.view(), Some(1.0)).unwrap());
     assert!(
         long_anomaly_peak <= anomaly_peak + 1024,
         "anomaly {anomaly_peak}, longer chain {long_anomaly_peak}"
     );
     drop(long_anomaly);
 
-    // Training must reuse scratch too; owned training rows require N allocations.
-    let training: Vec<_> = (0..192).map(|i| [i as f64]).collect();
+    // Training stores all rows in one allocation and reuses search scratch.
+    let training = Matrix::from_shape_fn((192, 1), |(i, _)| i as f64);
     let labels: Vec<_> = (0..192).map(|i| i % 3).collect();
     let small_options = FitOptions::builder()
         .k_values([1, 3, 5])
@@ -184,9 +201,9 @@ fn summary_memory_does_not_scale_as_draws_times_test_rows() -> bayes_knn::Result
         .discard_initial(0)
         .build()?;
     let (small_fit, fitting_allocations) =
-        allocation_count(|| fit_bayesknn(&training, &labels, &small_options).unwrap());
+        allocation_count(|| fit_bayesknn(training.view(), &labels, &small_options).unwrap());
     assert!(
-        fitting_allocations <= training.len() + 64,
+        fitting_allocations <= 64,
         "fit allocations: {fitting_allocations}"
     );
     drop(small_fit);
@@ -244,7 +261,7 @@ fn summary_memory_does_not_scale_as_draws_times_test_rows() -> bayes_knn::Result
         .seed(17)
         .build()?;
     let (long_fit, fit_peak) =
-        peak_bytes(|| fit_bayesknn(&x, &labels[..6], &long_options).unwrap());
+        peak_bytes(|| fit_bayesknn(x.view(), &labels[..6], &long_options).unwrap());
     let expected_vectors = n * (2 * size_of::<f64>() + size_of::<usize>());
     assert!(
         fit_peak <= expected_vectors + 16 * 1024,
@@ -267,12 +284,13 @@ fn summary_memory_does_not_scale_as_draws_times_test_rows() -> bayes_knn::Result
     assert_eq!(count_allocations, 1);
     drop(table);
     // Check the construction path too, including neighbour-search scratch.
-    let large_labels: Vec<_> = (0..training.len()).map(|i| i % 16).collect();
+    let large_labels: Vec<_> = (0..training.nrows()).map(|i| i % 16).collect();
     let ks: Vec<_> = (1..=50).collect();
-    let (built_counts, construction_peak) =
-        peak_bytes(|| count_storage::training_counts(&training, &large_labels, 16, &ks).unwrap());
-    let compact_bytes = training.len() * ks.len() * 16;
-    let workspace_bytes = training.len() * size_of::<(usize, f64)>() + 16 * size_of::<usize>();
+    let (built_counts, construction_peak) = peak_bytes(|| {
+        count_storage::training_counts(training.view(), &large_labels, 16, &ks).unwrap()
+    });
+    let compact_bytes = training.nrows() * ks.len() * 16;
+    let workspace_bytes = training.nrows() * size_of::<(usize, f64)>() + 16 * size_of::<usize>();
     assert!(
         construction_peak <= compact_bytes + workspace_bytes + 1024,
         "count construction peak: {construction_peak}"

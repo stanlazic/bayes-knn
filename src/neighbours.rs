@@ -1,25 +1,16 @@
 use crate::{Error, Result};
+use ndarray::{Array3, ArrayView1, ArrayView2};
 
-pub(crate) fn validate_matrix(x: &[impl AsRef<[f64]>], input: &'static str) -> Result<usize> {
-    let width = x.first().map_or(0, |row| row.as_ref().len());
-    if width == 0 {
+pub(crate) fn validate_matrix(x: ArrayView2<'_, f64>, input: &'static str) -> Result<usize> {
+    if x.nrows() == 0 || x.ncols() == 0 {
         return Err(Error::EmptyMatrix { input });
     }
-    for (row, values) in x.iter().enumerate() {
-        let values = values.as_ref();
-        if values.len() != width {
-            return Err(Error::RaggedMatrix {
-                input,
-                row,
-                expected: width,
-                actual: values.len(),
-            });
-        }
+    for (row, values) in x.outer_iter().enumerate() {
         if let Some(column) = values.iter().position(|value| !value.is_finite()) {
             return Err(Error::NonFiniteFeature { input, row, column });
         }
     }
-    Ok(width)
+    Ok(x.ncols())
 }
 
 /// Scratch storage reused across training and prediction queries.
@@ -41,21 +32,21 @@ impl Workspace {
     /// borrows scratch storage and is replaced by the next query.
     pub fn nearest(
         &mut self,
-        point: &[f64],
-        train: &[impl AsRef<[f64]>],
+        point: ArrayView1<'_, f64>,
+        train: ArrayView2<'_, f64>,
         exclude: Option<usize>,
         max_k: usize,
     ) -> Result<&[(usize, f64)]> {
         let distances = &mut self.distances;
         distances.clear();
-        for (j, row) in train.iter().enumerate() {
+        for (j, row) in train.outer_iter().enumerate() {
             if Some(j) == exclude {
                 continue;
             }
             // hypot avoids squaring overflow for large but representable distances.
             let distance = point
                 .iter()
-                .zip(row.as_ref())
+                .zip(row.iter())
                 .fold(0.0_f64, |d, (a, b)| d.hypot(a - b));
             if !distance.is_finite() {
                 return Err(Error::NumericalOverflow {
@@ -122,11 +113,11 @@ macro_rules! count_types {
 
 count_types!(u8, u16, u32, usize);
 
-/// Contiguous [candidate k][observation][class] counts. A likelihood evaluation
+/// Contiguous (candidate k, observation, class) counts. A likelihood evaluation
 /// scans one candidate's entire block in observation order.
 #[derive(Clone, Debug)]
 pub(crate) struct Counts<T = usize> {
-    pub data: Vec<T>,
+    pub data: Array3<T>,
     pub nrows: usize,
     pub nc: usize,
 }
@@ -146,7 +137,7 @@ impl<T: Count> Counts<T> {
                 computation: "neighbour count dimensions",
             })?;
         Ok(Self {
-            data: vec![T::default(); capacity],
+            data: Array3::from_elem((nk, nrows, nc), T::default()),
             nrows,
             nc,
         })
@@ -154,17 +145,17 @@ impl<T: Count> Counts<T> {
 
     pub fn get(&self, row: usize, k_idx: usize) -> &[T] {
         let start = (k_idx * self.nrows + row) * self.nc;
-        &self.data[start..start + self.nc]
+        &self.data.as_slice().unwrap()[start..start + self.nc]
     }
 
     pub fn for_k(&self, k_idx: usize) -> &[T] {
         let block = self.nrows * self.nc;
-        &self.data[k_idx * block..(k_idx + 1) * block]
+        &self.data.as_slice().unwrap()[k_idx * block..(k_idx + 1) * block]
     }
 
     pub fn set(&mut self, row: usize, k_idx: usize, values: &[usize]) -> Result<()> {
         let start = (k_idx * self.nrows + row) * self.nc;
-        let target = &mut self.data[start..start + self.nc];
+        let target = &mut self.data.as_slice_mut().unwrap()[start..start + self.nc];
         assert_eq!(values.len(), target.len());
         for (target, &value) in target.iter_mut().zip(values) {
             *target = T::from_usize(value)?;
@@ -198,12 +189,13 @@ impl TrainingCounts {
 }
 
 pub(crate) fn training_counts(
-    train: &[impl AsRef<[f64]>],
+    train: ArrayView2<'_, f64>,
     labels: &[usize],
     nc: usize,
     k_values: &[usize],
 ) -> Result<TrainingCounts> {
-    let mut out = TrainingCounts::new(train.len(), k_values.len(), nc, *k_values.last().unwrap())?;
+    let mut out =
+        TrainingCounts::new(train.nrows(), k_values.len(), nc, *k_values.last().unwrap())?;
     match &mut out {
         TrainingCounts::U8(table) => fill_counts(train, train, labels, k_values, true, table)?,
         TrainingCounts::U16(table) => fill_counts(train, train, labels, k_values, true, table)?,
@@ -214,17 +206,17 @@ pub(crate) fn training_counts(
 }
 
 fn fill_counts<T: Count>(
-    query: &[impl AsRef<[f64]>],
-    train: &[impl AsRef<[f64]>],
+    query: ArrayView2<'_, f64>,
+    train: ArrayView2<'_, f64>,
     labels: &[usize],
     k_values: &[usize],
     training: bool,
     out: &mut Counts<T>,
 ) -> Result<()> {
-    let mut workspace = Workspace::new(train.len(), out.nc);
-    for (i, point) in query.iter().enumerate() {
+    let mut workspace = Workspace::new(train.nrows(), out.nc);
+    for (i, point) in query.outer_iter().enumerate() {
         workspace.nearest(
-            point.as_ref(),
+            point,
             train,
             training.then_some(i),
             *k_values.last().unwrap(),
@@ -236,14 +228,14 @@ fn fill_counts<T: Count>(
 
 #[cfg(test)]
 pub(crate) fn counts(
-    query: &[impl AsRef<[f64]>],
-    train: &[impl AsRef<[f64]>],
+    query: ArrayView2<'_, f64>,
+    train: ArrayView2<'_, f64>,
     labels: &[usize],
     nc: usize,
     k_values: &[usize],
     training: bool,
 ) -> Result<Counts> {
-    let mut out = Counts::new(query.len(), k_values.len(), nc)?;
+    let mut out = Counts::new(query.nrows(), k_values.len(), nc)?;
     fill_counts(query, train, labels, k_values, training, &mut out)?;
     Ok(out)
 }

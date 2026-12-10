@@ -6,13 +6,14 @@
 //! # Quick start
 //!
 //! ```
+//! use bayes_knn::ndarray::array;
 //! use bayes_knn::{fit_bayesknn, predict_class, FitOptions};
-//! let x = vec![vec![0.0], vec![0.2], vec![3.8], vec![4.0]];
+//! let x = array![[0.0], [0.2], [3.8], [4.0]];
 //! let y = ["a", "a", "b", "b"];
 //! let options = FitOptions::builder()
 //!     .k_values([1, 2]).nsamples(500).seed(42).build()?;
-//! let fit = fit_bayesknn(&x, &y, &options)?;
-//! let prediction = predict_class(&fit, &vec![vec![0.1], vec![3.9]])?;
+//! let fit = fit_bayesknn(x.view(), &y, &options)?;
+//! let prediction = predict_class(&fit, array![[0.1], [3.9]].view())?;
 //! assert_eq!(prediction.yhat, ["a", "b"]);
 //! # Ok::<(), bayes_knn::Error>(())
 //! ```
@@ -41,11 +42,14 @@
 //!
 //! # Data conventions and resource use
 //!
-//! Inputs are borrowed slices of rows implementing `AsRef<[f64]>`, including
-//! vectors, fixed-size arrays, and borrowed slices. [`Matrix`] is the owned
-//! vector-of-vectors type used for outputs. Inputs must be nonempty, rectangular,
-//! and finite. Labels implement `Ord + Clone`; missing labels must be handled by the
-//! caller. Prediction columns follow [`BayesKNNFit::classes`]. Neighbour counts
+//! Inputs are borrowed [`ArrayView2<f64>`](ndarray::ArrayView2) matrices;
+//! pass `x.view()` from an owned [`Matrix`] (`Array2<f64>`). Sliced, transposed,
+//! and other strided views are supported. Fitting copies predictors into
+//! contiguous row-major storage; queries are read directly without a matrix copy.
+//! Outputs also use contiguous arrays. Inputs must have at least one row and
+//! column and contain finite values. Labels implement `Ord + Clone`; missing
+//! labels must be handled by the caller. Prediction columns follow
+//! [`BayesKNNFit::classes`]. Neighbour counts
 //! k start at one, while class encodings and candidate indices start at zero.
 //! Equal-distance neighbours are ordered by their training row indices.
 //!
@@ -93,6 +97,10 @@ mod options;
 pub mod prior;
 mod sampler;
 
+/// Array types, views, and construction macros used by this crate.
+pub use ndarray;
+use ndarray::{Array2, Array3, ArrayView2, s};
+
 pub use error::Error;
 pub use options::{FitOptions, FitOptionsBuilder};
 pub use prior::{BetaPrior, GammaPrior, HalfNormal};
@@ -100,13 +108,17 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use rayon::prelude::*;
 use std::fmt;
 
-/// A row-major matrix: `matrix[observation][feature_or_class]`.
+/// An owned two-dimensional array of `f64` values, indexed `matrix[[row, column]]`.
 ///
-/// Each row is separately allocated. Input APIs also accept arrays and borrowed
-/// row slices through `&[impl AsRef<[f64]>]`. Validation requires at least one row
-/// and one column, equal row lengths, and finite values. Training additionally
-/// requires at least two rows. See the [crate example](crate) for construction.
-pub type Matrix = Vec<Vec<f64>>;
+/// For predictors and probability summaries, rows are observations and columns
+/// are features or classes. Anomaly draw matrices use draws as rows.
+/// Fitting and prediction accept [`ArrayView2`] via
+/// `matrix.view()`, including noncontiguous views. Fitted predictors and returned
+/// matrices use contiguous row-major storage. Construct matrices with
+/// [`array!`](ndarray::array) or [`Matrix::from_shape_vec`].
+/// Inputs require at least one row and column and finite values; training
+/// requires at least two rows. See the [crate example](crate).
+pub type Matrix = Array2<f64>;
 /// Result returned by fallible fitting, prediction, and prior validation APIs.
 ///
 /// The error type is [`Error`]; see [`fit_bayesknn`] for an example using `?`.
@@ -176,10 +188,11 @@ pub struct BayesKNNFit<L> {
 }
 
 impl<L> BayesKNNFit<L> {
-    /// Training predictors as `[training_row][feature]`, in original row order.
+    /// Borrowed, contiguous row-major predictors indexed `[[training_row, feature]]`,
+    /// in original row order.
     /// Values retain the caller's scale; fitting does not standardize them.
-    pub fn x_train(&self) -> &[Vec<f64>] {
-        &self.x_train
+    pub fn x_train(&self) -> ArrayView2<'_, f64> {
+        self.x_train.view()
     }
     /// Encoded training labels in original row order. Every value is a zero-based
     /// index into [`classes`](Self::classes).
@@ -217,8 +230,8 @@ impl<L> fmt::Display for BayesKNNFit<L> {
         write!(
             f,
             "BayesKNNFit(n_train={}, n_features={}, n_classes={}, n_k={}, n_draws={})",
-            self.x_train.len(),
-            self.x_train[0].len(),
+            self.x_train.nrows(),
+            self.x_train.ncols(),
             self.classes.len(),
             self.k_values.len(),
             self.chain.beta.len()
@@ -239,16 +252,17 @@ impl<L> fmt::Display for BayesKNNFit<L> {
 /// candidate k values, exact Gibbs updates for k, and log-scale MH for beta.
 ///
 /// Labels may be any `Ord + Clone` type (e.g. integers, strings, enums).
-/// Training data are copied into the fit. Missing labels should be removed
-/// before fitting; wrapper types such as `Option` are treated as ordinary labels.
+/// Training data are copied into contiguous row-major storage in the fit.
+/// Missing labels should be removed before fitting; wrapper types such as
+/// `Option` are treated as ordinary labels.
 /// One-class training sets are allowed. Equal-distance neighbours are ordered by
 /// training row index; only the observation itself is excluded, not other rows
 /// with identical features.
 ///
 /// # Arguments
 ///
-/// - `x_train`: borrowed rows (`Vec<f64>`, arrays, or slices) with at least two
-///   rows and one feature, rectangular and finite.
+/// - `x_train`: a borrowed matrix view with at least two rows and one feature,
+///   containing finite values. Any stride layout is accepted.
 ///   Predictors should already be on an appropriate common scale.
 /// - `y_train`: one sortable label per training row.
 /// - `options`: candidates, prior, sampling settings, and optional seed. See
@@ -275,12 +289,13 @@ impl<L> fmt::Display for BayesKNNFit<L> {
 /// # Examples
 ///
 /// ```
+/// use bayes_knn::ndarray::array;
 /// use bayes_knn::{fit_bayesknn, FitOptions};
-/// let x = vec![vec![0.0], vec![0.2], vec![3.8], vec![4.0]];
+/// let x = array![[0.0], [0.2], [3.8], [4.0]];
 /// let options = FitOptions::builder()
 ///     .k_values([1, 2]).nsamples(200).discard_initial(100)
 ///     .nchains(2).seed(42).build()?;
-/// let fit = fit_bayesknn(&x, &["a", "a", "b", "b"], &options)?;
+/// let fit = fit_bayesknn(x.view(), &["a", "a", "b", "b"], &options)?;
 /// assert_eq!(fit.classes(), &["a", "b"]);
 /// assert_eq!(fit.chain().beta.len(), 400);
 /// let sampled_k: Vec<_> = fit.chain().k_idx.iter()
@@ -290,12 +305,12 @@ impl<L> fmt::Display for BayesKNNFit<L> {
 /// # Ok::<(), bayes_knn::Error>(())
 /// ```
 pub fn fit_bayesknn<L: Ord + Clone, P: BetaPrior>(
-    x_train: &[impl AsRef<[f64]>],
+    x_train: ArrayView2<'_, f64>,
     y_train: &[L],
     options: &FitOptions<P>,
 ) -> Result<BayesKNNFit<L>> {
     neighbours::validate_matrix(x_train, "Xtrain")?;
-    let n = x_train.len();
+    let n = x_train.nrows();
     if n < 2 {
         return Err(Error::TooFewObservations { actual: n });
     }
@@ -326,7 +341,9 @@ pub fn fit_bayesknn<L: Ord + Clone, P: BetaPrior>(
         .iter()
         .map(|y| classes.binary_search(y).unwrap())
         .collect();
-    let counts = neighbours::training_counts(x_train, &labels, classes.len(), &k_values)?;
+    checked_array_size(x_train.shape(), "training matrix dimensions")?;
+    let x_train = x_train.as_standard_layout().into_owned();
+    let counts = neighbours::training_counts(x_train.view(), &labels, classes.len(), &k_values)?;
     let mut rng = match options.seed {
         Some(seed) => StdRng::seed_from_u64(seed),
         None => StdRng::try_from_os_rng().map_err(|e| Error::RandomInitializationFailed {
@@ -368,7 +385,7 @@ pub fn fit_bayesknn<L: Ord + Clone, P: BetaPrior>(
         }
     };
     Ok(BayesKNNFit {
-        x_train: x_train.iter().map(|row| row.as_ref().to_vec()).collect(),
+        x_train,
         y_train: labels,
         classes,
         k_values,
@@ -381,25 +398,27 @@ pub fn fit_bayesknn<L: Ord + Clone, P: BetaPrior>(
 /// Posterior class probabilities returned by [`predict_proba`] or
 /// [`predict_proba_with_draws`].
 ///
-/// Summary matrices have shape `n_test × n_classes`. Columns follow `classes`.
+/// Summary matrices have shape `n_test × n_classes` in contiguous row-major
+/// storage. Columns follow `classes`.
 /// The bounds are marginal quantiles for each class probability; the bounds in
 /// a row need not sum to one and are not a simultaneous interval across classes.
 /// See [`predict_proba`] for a runnable example.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ProbabilityPrediction<L> {
-    /// Posterior mean probabilities, indexed `[test_row][class]`.
+    /// Posterior mean probabilities, indexed `[[test_row, class]]`.
     /// Each row sums to one within floating-point rounding.
     pub p_mean: Matrix,
-    /// Pointwise 2.5% quantiles, indexed `[test_row][class]`.
+    /// Pointwise 2.5% quantiles, indexed `[[test_row, class]]`.
     pub p_lo: Matrix,
-    /// Pointwise 97.5% quantiles, indexed `[test_row][class]`.
+    /// Pointwise 97.5% quantiles, indexed `[[test_row, class]]`.
     pub p_hi: Matrix,
-    /// Optional probability draws indexed as `[draw][test_row][class]`.
+    /// Optional contiguous row-major array of shape
+    /// `(total_draws, n_test, n_classes)`, indexed `[[draw, test_row, class]]`.
     /// `None` for [`predict_proba`]; `Some` for [`predict_proba_with_draws`].
     /// Draw order matches [`BayesKNNFit::chain`]. These are conditional class
     /// probabilities for each parameter draw, not sampled categorical labels.
-    pub p_draws: Option<Vec<Matrix>>,
+    pub p_draws: Option<Array3<f64>>,
     /// Sorted original labels identifying probability columns.
     pub classes: Vec<L>,
 }
@@ -411,7 +430,7 @@ pub struct ProbabilityPrediction<L> {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct MeanProbabilityPrediction<L> {
-    /// Mean class probabilities, indexed `[test_row][class]`.
+    /// Mean class probabilities, indexed `[[test_row, class]]`.
     /// Each row sums to one within floating-point rounding.
     pub p_mean: Matrix,
     /// Sorted original labels identifying probability columns.
@@ -430,19 +449,29 @@ pub struct ClassPrediction<L> {
     pub yhat_encoded: Vec<usize>,
     /// Original labels, with `yhat[i] == classes[yhat_encoded[i]]`.
     pub yhat: Vec<L>,
-    /// Posterior mean probabilities, indexed `[test_row][class]`.
+    /// Posterior mean probabilities, indexed `[[test_row, class]]`.
     pub p_mean: Matrix,
-    /// Pointwise 2.5% quantiles, indexed `[test_row][class]`.
+    /// Pointwise 2.5% quantiles, indexed `[[test_row, class]]`.
     pub p_lo: Matrix,
-    /// Pointwise 97.5% quantiles, indexed `[test_row][class]`.
+    /// Pointwise 97.5% quantiles, indexed `[[test_row, class]]`.
     pub p_hi: Matrix,
     /// Sorted original labels identifying probability columns.
     pub classes: Vec<L>,
 }
 
-fn validate_test<L>(fit: &BayesKNNFit<L>, x_test: &[impl AsRef<[f64]>]) -> Result<()> {
+fn checked_array_size(shape: &[usize], computation: &'static str) -> Result<()> {
+    shape
+        .iter()
+        .try_fold(1usize, |n, &dim| n.checked_mul(dim))
+        .and_then(|n| n.checked_mul(size_of::<f64>()))
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .ok_or(Error::NumericalOverflow { computation })?;
+    Ok(())
+}
+
+fn validate_test<L>(fit: &BayesKNNFit<L>, x_test: ArrayView2<'_, f64>) -> Result<()> {
     let actual = neighbours::validate_matrix(x_test, "Xtest")?;
-    let expected = fit.x_train[0].len();
+    let expected = fit.x_train.ncols();
     if actual != expected {
         return Err(Error::FeatureCountMismatch { expected, actual });
     }
@@ -451,8 +480,9 @@ fn validate_test<L>(fit: &BayesKNNFit<L>, x_test: &[impl AsRef<[f64]>]) -> Resul
 
 /// Posterior mean class probabilities and pointwise 95% credible intervals.
 ///
-/// `x_test` borrows test rows (vectors, arrays, or slices), with the same feature
-/// count and scaling as the fit's training data. For each retained parameter draw, this
+/// `x_test` is a borrowed matrix view with the same feature count and scaling
+/// as the training data. Strided views are read directly without copying the
+/// query matrix. For each retained parameter draw, this
 /// computes a softmax of `beta * class_count / k`, then averages across all
 /// draws. Quantiles use linear interpolation between sorted draws.
 ///
@@ -474,34 +504,35 @@ fn validate_test<L>(fit: &BayesKNNFit<L>, x_test: &[impl AsRef<[f64]>]) -> Resul
 ///
 /// # Errors
 ///
-/// Returns [`Error`] if `x_test` is empty, has zero columns, is ragged, contains
+/// Returns [`Error`] if `x_test` is empty, has zero columns, contains
 /// nonfinite values, or has a different feature count from the training data.
-/// Also returns an error on checked neighbour-count or interval-workspace
-/// dimension overflow or an unrepresentable Euclidean distance. Allocation
+/// Also returns an error on checked neighbour-count, output, or interval-workspace
+/// size overflow or an unrepresentable Euclidean distance. Allocation
 /// failures are not converted into this error type.
 ///
 /// # Examples
 ///
 /// ```
+/// use bayes_knn::ndarray::array;
 /// use bayes_knn::{fit_bayesknn, predict_proba, FitOptions};
-/// # let x = vec![vec![0.0], vec![0.2], vec![3.8], vec![4.0]];
+/// # let x = array![[0.0], [0.2], [3.8], [4.0]];
 /// # let options = FitOptions::builder().nsamples(200).discard_initial(100)
 /// #     .seed(42).build()?;
-/// # let fit = fit_bayesknn(&x, &["a", "a", "b", "b"], &options)?;
-/// let test = vec![vec![0.1], vec![3.9]];
-/// let pred = predict_proba(&fit, &test)?;
+/// # let fit = fit_bayesknn(x.view(), &["a", "a", "b", "b"], &options)?;
+/// let test = array![[0.1], [3.9]];
+/// let pred = predict_proba(&fit, test.view())?;
 /// assert_eq!(pred.classes, ["a", "b"]);
 /// assert!(pred.p_draws.is_none());
-/// for row in &pred.p_mean {
+/// for row in pred.p_mean.outer_iter() {
 ///     assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-12);
 /// }
 /// println!("P(a) at first point: {} (95% interval: {}, {})",
-///     pred.p_mean[0][0], pred.p_lo[0][0], pred.p_hi[0][0]);
+///     pred.p_mean[[0, 0]], pred.p_lo[[0, 0]], pred.p_hi[[0, 0]]);
 /// # Ok::<(), bayes_knn::Error>(())
 /// ```
 pub fn predict_proba<L: Clone>(
     fit: &BayesKNNFit<L>,
-    x_test: &[impl AsRef<[f64]>],
+    x_test: ArrayView2<'_, f64>,
 ) -> Result<ProbabilityPrediction<L>> {
     predict_probabilities(fit, x_test, PredictionMode::Summary)
 }
@@ -510,9 +541,9 @@ pub fn predict_proba<L: Clone>(
 ///
 /// Computes the same summaries as [`predict_proba`], but
 /// [`ProbabilityPrediction::p_draws`] is `Some(draws)`, indexed
-/// `[draw][test_row][class]` in the order of [`BayesKNNFit::chain`]. Retaining draws
+/// `[[draw, test_row, class]]` in the order of [`BayesKNNFit::chain`]. Retaining draws
 /// enables joint calculations across test points, at an additional memory cost
-/// of `O(total_draws * n_test * n_classes)` plus nested-vector overhead.
+/// of `O(total_draws * n_test * n_classes)`.
 ///
 /// # Errors
 ///
@@ -523,21 +554,21 @@ pub fn predict_proba<L: Clone>(
 /// # Examples
 ///
 /// ```
+/// use bayes_knn::ndarray::array;
 /// use bayes_knn::{fit_bayesknn, predict_proba_with_draws, FitOptions};
 /// # let options = FitOptions::builder().nsamples(100).seed(42).build()?;
-/// # let fit = fit_bayesknn(&[[0.0], [0.2], [3.8], [4.0]],
+/// # let fit = fit_bayesknn(array![[0.0], [0.2], [3.8], [4.0]].view(),
 /// #     &["a", "a", "b", "b"], &options)?;
-/// let pred = predict_proba_with_draws(&fit, &[[0.1], [3.9]])?;
+/// let pred = predict_proba_with_draws(&fit, array![[0.1], [3.9]].view())?;
 /// if let Some(draws) = &pred.p_draws {
-///     assert_eq!(draws.len(), fit.chain().beta.len());
-///     assert_eq!(draws[0].len(), 2); // Test rows.
-///     assert_eq!(draws[0][0].len(), pred.classes.len());
+///     assert_eq!(draws.dim(), (fit.chain().beta.len(), 2, pred.classes.len()));
+///     println!("First probability: {}", draws[[0, 0, 0]]);
 /// }
 /// # Ok::<(), bayes_knn::Error>(())
 /// ```
 pub fn predict_proba_with_draws<L: Clone>(
     fit: &BayesKNNFit<L>,
-    x_test: &[impl AsRef<[f64]>],
+    x_test: ArrayView2<'_, f64>,
 ) -> Result<ProbabilityPrediction<L>> {
     predict_probabilities(fit, x_test, PredictionMode::Draws)
 }
@@ -559,21 +590,22 @@ pub fn predict_proba_with_draws<L: Clone>(
 /// # Examples
 ///
 /// ```
+/// use bayes_knn::ndarray::array;
 /// use bayes_knn::{fit_bayesknn, predict_proba_mean, FitOptions};
 /// # let options = FitOptions::builder().nsamples(100).seed(42).build()?;
-/// # let fit = fit_bayesknn(&[[0.0], [0.2], [3.8], [4.0]],
+/// # let fit = fit_bayesknn(array![[0.0], [0.2], [3.8], [4.0]].view(),
 /// #     &["a", "a", "b", "b"], &options)?;
-/// let pred = predict_proba_mean(&fit, &[[0.1], [3.9]])?;
+/// let pred = predict_proba_mean(&fit, array![[0.1], [3.9]].view())?;
 /// assert_eq!(pred.classes, ["a", "b"]);
-/// assert_eq!(pred.p_mean.len(), 2);
-/// for row in &pred.p_mean {
+/// assert_eq!(pred.p_mean.nrows(), 2);
+/// for row in pred.p_mean.outer_iter() {
 ///     assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-12);
 /// }
 /// # Ok::<(), bayes_knn::Error>(())
 /// ```
 pub fn predict_proba_mean<L: Clone>(
     fit: &BayesKNNFit<L>,
-    x_test: &[impl AsRef<[f64]>],
+    x_test: ArrayView2<'_, f64>,
 ) -> Result<MeanProbabilityPrediction<L>> {
     let prediction = predict_probabilities(fit, x_test, PredictionMode::Mean);
     prediction.map(|p| MeanProbabilityPrediction {
@@ -589,11 +621,11 @@ enum PredictionMode {
     Draws,
 }
 
-// Mean mode leaves the internal interval vectors empty; only p_mean and classes
+// Mean mode leaves the internal interval matrices empty; only p_mean and classes
 // are exposed by predict_proba_mean. All modes share the same accumulation order.
 fn predict_probabilities<L: Clone>(
     fit: &BayesKNNFit<L>,
-    x_test: &[impl AsRef<[f64]>],
+    x_test: ArrayView2<'_, f64>,
     mode: PredictionMode,
 ) -> Result<ProbabilityPrediction<L>> {
     validate_test(fit, x_test)?;
@@ -601,29 +633,24 @@ fn predict_probabilities<L: Clone>(
     let ns = fit.chain.beta.len();
     let intervals = mode != PredictionMode::Mean;
     if intervals {
-        ns.checked_mul(nc).ok_or(Error::NumericalOverflow {
-            computation: "probability interval workspace",
-        })?;
+        checked_array_size(&[nc, ns], "probability interval workspace")?;
     }
     let mut p_draws = if mode == PredictionMode::Draws {
-        ns.checked_mul(x_test.len())
-            .and_then(|n| n.checked_mul(nc))
-            .ok_or(Error::NumericalOverflow {
-                computation: "probability draw dimensions",
-            })?;
-        Some(vec![vec![vec![0.0; nc]; x_test.len()]; ns])
+        checked_array_size(&[ns, x_test.nrows(), nc], "probability draw dimensions")?;
+        Some(Array3::zeros((ns, x_test.nrows(), nc)))
     } else {
         None
     };
-    let mut p_mean = Vec::with_capacity(x_test.len());
-    let mut p_lo = Vec::with_capacity(if intervals { x_test.len() } else { 0 });
-    let mut p_hi = Vec::with_capacity(if intervals { x_test.len() } else { 0 });
+    checked_array_size(&[x_test.nrows(), nc], "probability summary dimensions")?;
+    let mut p_mean = Matrix::zeros((x_test.nrows(), nc));
+    let mut p_lo = Matrix::zeros((if intervals { x_test.nrows() } else { 0 }, nc));
+    let mut p_hi = Matrix::zeros((if intervals { x_test.nrows() } else { 0 }, nc));
     // Class-major workspace allows each class's quantile endpoints to be selected
     // in place. It is allocated only for intervals and reused for every test row.
     let mut row_draws = if intervals {
-        vec![vec![0.0; ns]; nc]
+        Matrix::zeros((nc, ns))
     } else {
-        Vec::new()
+        Matrix::zeros((0, 0))
     };
     let mut probabilities = vec![0.0; nc];
     let mut sums = vec![0.0; nc];
@@ -639,15 +666,10 @@ fn predict_probabilities<L: Clone>(
             active_k.push(fit.k_values[j]);
         }
     }
-    let mut workspace = neighbours::Workspace::new(fit.x_train.len(), nc);
+    let mut workspace = neighbours::Workspace::new(fit.x_train.nrows(), nc);
     let mut counts = neighbours::Counts::<usize>::new(1, active_k.len(), nc)?;
-    for (i, point) in x_test.iter().enumerate() {
-        workspace.nearest(
-            point.as_ref(),
-            &fit.x_train,
-            None,
-            *active_k.last().unwrap(),
-        )?;
+    for (i, point) in x_test.outer_iter().enumerate() {
+        workspace.nearest(point, fit.x_train.view(), None, *active_k.last().unwrap())?;
         workspace.write_counts(&fit.y_train, &active_k, &mut counts, 0)?;
         sums.fill(0.0);
         constant.fill(true);
@@ -665,30 +687,29 @@ fn predict_probabilities<L: Clone>(
                 }
                 constant[m] &= p == first[m];
                 if intervals {
-                    row_draws[m][s] = p;
+                    row_draws[[m, s]] = p;
                 }
             }
             if let Some(draws) = &mut p_draws {
-                draws[s][i].copy_from_slice(&probabilities);
+                draws
+                    .slice_mut(s![s, i, ..])
+                    .as_slice_mut()
+                    .unwrap()
+                    .copy_from_slice(&probabilities);
             }
         }
         // Match math::mean's exact handling of constant values. Since each
         // probability is <= 1, the sum cannot overflow for any usize draw count.
-        p_mean.push(
-            (0..nc)
-                .map(|m| {
-                    if constant[m] {
-                        first[m]
-                    } else {
-                        sums[m] / ns as f64
-                    }
-                })
-                .collect(),
-        );
+        for m in 0..nc {
+            p_mean[[i, m]] = if constant[m] {
+                first[m]
+            } else {
+                sums[m] / ns as f64
+            };
+        }
         if intervals {
-            let mut lo = Vec::with_capacity(nc);
-            let mut hi = Vec::with_capacity(nc);
-            for (m, values) in row_draws.iter_mut().enumerate() {
+            for (m, mut row) in row_draws.outer_iter_mut().enumerate() {
+                let values = row.as_slice_mut().unwrap();
                 let (lower, upper) = if constant[m] {
                     // Constant draws are already sorted. Preserve the original
                     // interpolation arithmetic while skipping selection entirely.
@@ -702,11 +723,9 @@ fn predict_probabilities<L: Clone>(
                         math::quantile_in_place(values, 0.975),
                     )
                 };
-                lo.push(lower);
-                hi.push(upper);
+                p_lo[[i, m]] = lower;
+                p_hi[[i, m]] = upper;
             }
-            p_lo.push(lo);
-            p_hi.push(hi);
         }
     }
     Ok(ProbabilityPrediction {
@@ -738,24 +757,25 @@ fn predict_probabilities<L: Clone>(
 /// # Examples
 ///
 /// ```
+/// use bayes_knn::ndarray::array;
 /// use bayes_knn::{fit_bayesknn, predict_class, FitOptions};
-/// # let x = vec![vec![0.0], vec![0.2], vec![3.8], vec![4.0]];
+/// # let x = array![[0.0], [0.2], [3.8], [4.0]];
 /// # let options = FitOptions::builder().k_values([1, 2]).nsamples(200)
 /// #     .discard_initial(100).seed(42).build()?;
-/// # let fit = fit_bayesknn(&x, &["a", "a", "b", "b"], &options)?;
-/// let pred = predict_class(&fit, &vec![vec![0.1], vec![3.9]])?;
+/// # let fit = fit_bayesknn(x.view(), &["a", "a", "b", "b"], &options)?;
+/// let pred = predict_class(&fit, array![[0.1], [3.9]].view())?;
 /// assert_eq!(pred.yhat, ["a", "b"]);
 /// assert_eq!(pred.yhat_encoded, [0, 1]);
 /// # Ok::<(), bayes_knn::Error>(())
 /// ```
 pub fn predict_class<L: Clone>(
     fit: &BayesKNNFit<L>,
-    x_test: &[impl AsRef<[f64]>],
+    x_test: ArrayView2<'_, f64>,
 ) -> Result<ClassPrediction<L>> {
     let pred = predict_proba(fit, x_test)?;
     let yhat_encoded: Vec<_> = pred
         .p_mean
-        .iter()
+        .outer_iter()
         .map(|row| {
             let mut best = 0;
             for j in 1..row.len() {
@@ -803,11 +823,12 @@ pub struct KPosterior {
 /// # Examples
 ///
 /// ```
+/// use bayes_knn::ndarray::array;
 /// use bayes_knn::{fit_bayesknn, posterior_k_pmf, posterior_beta_summary, FitOptions};
-/// # let x = vec![vec![0.0], vec![0.2], vec![3.8], vec![4.0]];
+/// # let x = array![[0.0], [0.2], [3.8], [4.0]];
 /// # let options = FitOptions::builder().k_values([1, 2]).nsamples(200)
 /// #     .discard_initial(100).seed(42).build()?;
-/// # let fit = fit_bayesknn(&x, &["a", "a", "b", "b"], &options)?;
+/// # let fit = fit_bayesknn(x.view(), &["a", "a", "b", "b"], &options)?;
 /// let k = posterior_k_pmf(&fit);
 /// assert_eq!(k.k, [1, 2]);
 /// assert!((k.posterior_prob.iter().sum::<f64>() - 1.0).abs() < 1e-12);
@@ -892,7 +913,8 @@ pub struct AnomalyScores {
     /// Fraction of draws with distance strictly greater than the supplied
     /// threshold, per test row. `None` when no threshold was supplied.
     pub p_gt_threshold: Option<Vec<f64>>,
-    /// Euclidean distances, indexed `[draw][test_row]`.
+    /// Contiguous row-major distance matrix of shape `(total_draws, n_test)`,
+    /// indexed `[[draw, test_row]]`.
     /// Draw order matches [`BayesKNNFit::chain`]; beta does not affect distances.
     /// `None` for [`anomaly_score`], `Some` for [`anomaly_score_with_draws`].
     pub distance_draws: Option<Matrix>,
@@ -923,7 +945,7 @@ pub struct AnomalyScores {
 ///
 /// # Errors
 ///
-/// Returns [`Error`] if `x_test` is empty, has zero columns, is ragged, contains
+/// Returns [`Error`] if `x_test` is empty, has zero columns, contains
 /// nonfinite values, or has a different feature count from the training data.
 /// Also fails for a negative or nonfinite threshold or an unrepresentable
 /// Euclidean distance. Allocation failures are not converted into this error type.
@@ -931,12 +953,13 @@ pub struct AnomalyScores {
 /// # Examples
 ///
 /// ```
+/// use bayes_knn::ndarray::array;
 /// use bayes_knn::{anomaly_score, fit_bayesknn, FitOptions};
-/// # let x = vec![vec![0.0], vec![0.2], vec![3.8], vec![4.0]];
+/// # let x = array![[0.0], [0.2], [3.8], [4.0]];
 /// # let options = FitOptions::builder().k_values([1, 2]).nsamples(200)
 /// #     .discard_initial(100).seed(42).build()?;
-/// # let fit = fit_bayesknn(&x, &["a", "a", "b", "b"], &options)?;
-/// let scores = anomaly_score(&fit, &vec![vec![0.1], vec![10.0]], Some(1.0))?;
+/// # let fit = fit_bayesknn(x.view(), &["a", "a", "b", "b"], &options)?;
+/// let scores = anomaly_score(&fit, array![[0.1], [10.0]].view(), Some(1.0))?;
 /// assert_eq!(scores.p_gt_threshold, Some(vec![0.0, 1.0]));
 /// assert!(scores.mean_distance[0] < scores.mean_distance[1]);
 /// assert!(scores.distance_draws.is_none());
@@ -944,7 +967,7 @@ pub struct AnomalyScores {
 /// ```
 pub fn anomaly_score<L>(
     fit: &BayesKNNFit<L>,
-    x_test: &[impl AsRef<[f64]>],
+    x_test: ArrayView2<'_, f64>,
     threshold: Option<f64>,
 ) -> Result<AnomalyScores> {
     anomaly_scores(fit, x_test, threshold, false)
@@ -953,7 +976,7 @@ pub fn anomaly_score<L>(
 /// Summarize kth-neighbour distances and retain all individual distance draws.
 ///
 /// Returns the same summaries as [`anomaly_score`], plus
-/// [`AnomalyScores::distance_draws`] as `Some(matrix)` indexed `[draw][test_row]`.
+/// [`AnomalyScores::distance_draws`] as `Some(matrix)` indexed `[[draw, test_row]]`.
 /// Draw order matches [`BayesKNNFit::chain`], including concatenated chains.
 /// Beta does not affect these distances. Threshold exceedance is strict (`>`).
 /// See [`anomaly_score`] for input conventions and statistical interpretation.
@@ -964,25 +987,26 @@ pub fn anomaly_score<L>(
 /// # Errors
 ///
 /// Returns the same errors as [`anomaly_score`], and [`Error::NumericalOverflow`]
-/// if the draw dimensions overflow `usize`. Allocation failures are not converted
-/// into this error type.
+/// if the draw dimensions or byte size exceed allocation limits. Allocation
+/// failures are not converted into this error type.
 ///
 /// # Examples
 ///
 /// ```
+/// use bayes_knn::ndarray::array;
 /// use bayes_knn::{anomaly_score_with_draws, fit_bayesknn, FitOptions};
 /// let options = FitOptions::builder().k_values([1]).nsamples(20)
 ///     .discard_initial(10).seed(42).build()?;
-/// let fit = fit_bayesknn(&[[0.0], [2.0]], &["a", "b"], &options)?;
-/// let scores = anomaly_score_with_draws(&fit, &[[0.5]], Some(1.0))?;
+/// let fit = fit_bayesknn(array![[0.0], [2.0]].view(), &["a", "b"], &options)?;
+/// let scores = anomaly_score_with_draws(&fit, array![[0.5]].view(), Some(1.0))?;
 /// let draws = scores.distance_draws.as_ref().unwrap();
-/// assert_eq!(draws.len(), 20);
-/// assert_eq!(draws[0], [0.5]);
+/// assert_eq!(draws.dim(), (20, 1));
+/// assert_eq!(draws[[0, 0]], 0.5);
 /// # Ok::<(), bayes_knn::Error>(())
 /// ```
 pub fn anomaly_score_with_draws<L>(
     fit: &BayesKNNFit<L>,
-    x_test: &[impl AsRef<[f64]>],
+    x_test: ArrayView2<'_, f64>,
     threshold: Option<f64>,
 ) -> Result<AnomalyScores> {
     anomaly_scores(fit, x_test, threshold, true)
@@ -990,7 +1014,7 @@ pub fn anomaly_score_with_draws<L>(
 
 fn anomaly_scores<L>(
     fit: &BayesKNNFit<L>,
-    x_test: &[impl AsRef<[f64]>],
+    x_test: ArrayView2<'_, f64>,
     threshold: Option<f64>,
     retain_draws: bool,
 ) -> Result<AnomalyScores> {
@@ -1003,20 +1027,17 @@ fn anomaly_scores<L>(
     }
     let ns = fit.chain.k_idx.len();
     let distance_draws = if retain_draws {
-        ns.checked_mul(x_test.len())
-            .ok_or(Error::NumericalOverflow {
-                computation: "anomaly draw dimensions",
-            })?;
-        Some(vec![vec![0.0; x_test.len()]; ns])
+        checked_array_size(&[ns, x_test.nrows()], "anomaly draw dimensions")?;
+        Some(Matrix::zeros((ns, x_test.nrows())))
     } else {
         None
     };
     let mut result = AnomalyScores {
-        mean_distance: Vec::with_capacity(x_test.len()),
-        median_distance: Vec::with_capacity(x_test.len()),
-        q025_distance: Vec::with_capacity(x_test.len()),
-        q975_distance: Vec::with_capacity(x_test.len()),
-        p_gt_threshold: threshold.map(|_| Vec::with_capacity(x_test.len())),
+        mean_distance: Vec::with_capacity(x_test.nrows()),
+        median_distance: Vec::with_capacity(x_test.nrows()),
+        q025_distance: Vec::with_capacity(x_test.nrows()),
+        q975_distance: Vec::with_capacity(x_test.nrows()),
+        p_gt_threshold: threshold.map(|_| Vec::with_capacity(x_test.nrows())),
         distance_draws,
     };
     let frequencies = k_frequencies(fit);
@@ -1048,9 +1069,9 @@ fn anomaly_scores<L>(
         )
     });
     let max_k = active.last().unwrap().0;
-    let mut workspace = neighbours::Workspace::new(fit.x_train.len(), 0);
-    for (i, point) in x_test.iter().enumerate() {
-        let distances = workspace.nearest(point.as_ref(), &fit.x_train, None, max_k)?;
+    let mut workspace = neighbours::Workspace::new(fit.x_train.nrows(), 0);
+    for (i, point) in x_test.outer_iter().enumerate() {
+        let distances = workspace.nearest(point, fit.x_train.view(), None, max_k)?;
         let mut mean = 0.0;
         let mut cumulative = 0;
         let mut above = 0;
@@ -1076,7 +1097,7 @@ fn anomaly_scores<L>(
             probabilities.push(above as f64 / ns as f64);
         }
         if let Some(draws) = &mut result.distance_draws {
-            for (draw, &j) in draws.iter_mut().zip(&fit.chain.k_idx) {
+            for (mut draw, &j) in draws.outer_iter_mut().zip(&fit.chain.k_idx) {
                 draw[i] = distances[fit.k_values[j] - 1].1;
             }
         }

@@ -35,6 +35,7 @@ use crate::{Error, Result};
 /// A uniform prior restricted to `1 <= beta < 2`:
 ///
 /// ```
+/// use bayes_knn::ndarray::array;
 /// use bayes_knn::{BetaPrior, FitOptions, Result, fit_bayesknn};
 /// use rand::Rng;
 ///
@@ -57,8 +58,8 @@ use crate::{Error, Result};
 /// let options = FitOptions::builder()
 ///     .nsamples(100).discard_initial(100).seed(42)
 ///     .beta_prior(UniformBeta).build()?;
-/// let x = vec![vec![0.0], vec![0.2], vec![3.8], vec![4.0]];
-/// let fit = fit_bayesknn(&x, &["a", "a", "b", "b"], &options)?;
+/// let x = array![[0.0], [0.2], [3.8], [4.0]];
+/// let fit = fit_bayesknn(x.view(), &["a", "a", "b", "b"], &options)?;
 /// assert!(fit.chain().beta.iter().all(|b| (1.0..2.0).contains(b)));
 /// # Ok::<(), bayes_knn::Error>(())
 /// ```

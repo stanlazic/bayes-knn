@@ -8,8 +8,9 @@ use std::fmt;
 /// [`Error::InvalidPrior`] from their validation method.
 ///
 /// ```
+/// use bayes_knn::ndarray::array;
 /// use bayes_knn::{fit_bayesknn, Error, FitOptions};
-/// let result = fit_bayesknn(&[[0.0]], &["a"], &FitOptions::default());
+/// let result = fit_bayesknn(array![[0.0]].view(), &["a"], &FitOptions::default());
 /// match result {
 ///     Err(Error::TooFewObservations { actual }) => assert_eq!(actual, 1),
 ///     Err(other) => panic!("unexpected error: {other}"),
@@ -19,21 +20,10 @@ use std::fmt;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
-    /// A feature matrix has no rows or its first row has no columns.
+    /// A feature matrix has no rows or no columns.
     EmptyMatrix {
         /// Input name: `Xtrain` or `Xtest`.
         input: &'static str,
-    },
-    /// A feature row has a different length from the first row.
-    RaggedMatrix {
-        /// Input name: `Xtrain` or `Xtest`.
-        input: &'static str,
-        /// Zero-based offending row.
-        row: usize,
-        /// Number of columns in the first row.
-        expected: usize,
-        /// Number of columns in the offending row.
-        actual: usize,
     },
     /// A predictor is NaN or infinite.
     NonFiniteFeature {
@@ -110,17 +100,8 @@ impl fmt::Display for Error {
             Self::EmptyMatrix { input } => {
                 write!(f, "{input} must have at least one row and column")
             }
-            Self::RaggedMatrix {
-                input,
-                row,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "{input} row {row} has {actual} columns; expected {expected}"
-            ),
             Self::NonFiniteFeature { input, row, column } => {
-                write!(f, "{input}[{row}][{column}] must be finite")
+                write!(f, "{input}[[{row}, {column}]] must be finite")
             }
             Self::TooFewObservations { actual } => write!(
                 f,

@@ -1,7 +1,8 @@
 use super::*;
+use ndarray::{Axis, array};
 
 fn matrix(xs: &[f64]) -> Matrix {
-    xs.iter().map(|&x| vec![x]).collect()
+    Matrix::from_shape_vec((xs.len(), 1), xs.to_vec()).unwrap()
 }
 fn close(a: f64, b: f64) {
     assert!((a - b).abs() < 1e-12, "{a} != {b}");
@@ -30,13 +31,13 @@ fn options() -> FitOptions {
 
 // Convenience wrapper for assertions that need an owned neighbour list.
 fn nearest(
-    point: &[f64],
-    train: &[impl AsRef<[f64]>],
+    point: ndarray::ArrayView1<'_, f64>,
+    train: ArrayView2<'_, f64>,
     exclude: Option<usize>,
     k: usize,
 ) -> Result<Vec<(usize, f64)>> {
-    Ok(neighbours::Workspace::new(train.len(), 0)
-        .nearest(point, train, exclude, k)?
+    Ok(neighbours::Workspace::new(train.nrows(), 0)
+        .nearest(point, train.view(), exclude, k)?
         .to_vec())
 }
 
@@ -75,13 +76,32 @@ fn fake<L: Ord + Clone>(
 }
 
 #[test]
+fn matrix_allocation_sizes_are_checked_without_allocating() {
+    let max_elements = isize::MAX as usize / size_of::<f64>();
+    assert!(checked_array_size(&[2, 3, 4], "test array").is_ok());
+    assert!(checked_array_size(&[max_elements, 1], "test array").is_ok());
+    for shape in [
+        vec![max_elements + 1, 1],
+        vec![usize::MAX / size_of::<f64>() + 1, 1],
+        vec![usize::MAX, 2],
+    ] {
+        assert_eq!(
+            checked_array_size(&shape, "test array"),
+            Err(Error::NumericalOverflow {
+                computation: "test array"
+            })
+        );
+    }
+}
+
+#[test]
 fn neighbours_and_sparse_counts() {
     let x = matrix(&[0.0, 1.0, 3.0]);
     let order: Vec<Vec<_>> = x
-        .iter()
+        .outer_iter()
         .enumerate()
         .map(|(i, row)| {
-            nearest(row, &x, Some(i), 2)
+            nearest(row, x.view(), Some(i), 2)
                 .unwrap()
                 .iter()
                 .map(|&(j, _)| j)
@@ -89,12 +109,12 @@ fn neighbours_and_sparse_counts() {
         })
         .collect();
     assert_eq!(order, [vec![1, 2], vec![0, 2], vec![1, 0]]);
-    let counts = neighbours::counts(&x, &x, &[0, 1, 1], 2, &[1, 2], true).unwrap();
+    let counts = neighbours::counts(x.view(), x.view(), &[0, 1, 1], 2, &[1, 2], true).unwrap();
     assert_eq!(counts.get(0, 0), [0, 1]);
     assert_eq!(counts.get(0, 1), [0, 2]);
     assert_eq!(counts.get(1, 0), [1, 0]);
     assert_eq!(counts.get(1, 1), [1, 1]);
-    let sparse = neighbours::counts(&x, &x, &[0, 1, 1], 2, &[2], true).unwrap();
+    let sparse = neighbours::counts(x.view(), x.view(), &[0, 1, 1], 2, &[2], true).unwrap();
     assert_eq!(sparse.data.len(), 6);
     assert_eq!(sparse.get(0, 0), [0, 2]);
 }
@@ -103,23 +123,34 @@ fn neighbours_and_sparse_counts() {
 fn duplicate_coordinates_exclude_only_self_and_break_ties_by_index() {
     let x = matrix(&[0.0, 0.0, 0.0, 1.0]);
     assert_eq!(
-        nearest(&x[1], &x, Some(1), 2).unwrap(),
+        nearest(x.row(1), x.view(), Some(1), 2).unwrap(),
         [(0, 0.0), (2, 0.0)]
     );
-    assert_eq!(nearest(&x[1], &x, None, 2).unwrap(), [(0, 0.0), (1, 0.0)]);
-    let counts = neighbours::counts(&x, &x, &[0, 1, 2, 0], 3, &[2], true).unwrap();
+    assert_eq!(
+        nearest(x.row(1), x.view(), None, 2).unwrap(),
+        [(0, 0.0), (1, 0.0)]
+    );
+    let counts = neighbours::counts(x.view(), x.view(), &[0, 1, 2, 0], 3, &[2], true).unwrap();
     assert_eq!(counts.get(1, 0), [1, 0, 1]);
 }
 
 #[test]
 fn multidimensional_distances_and_overflow() {
-    let x = vec![vec![0.0, 0.0], vec![3.0, 4.0]];
-    assert_eq!(nearest(&x[0], &x, Some(0), 1).unwrap(), [(1, 5.0)]);
+    let x = array![[0.0, 0.0], [3.0, 4.0]];
+    assert_eq!(nearest(x.row(0), x.view(), Some(0), 1).unwrap(), [(1, 5.0)]);
     assert_eq!(
-        nearest(&[0.0], &matrix(&[1e200]), None, 1).unwrap()[0].1,
+        nearest(ndarray::aview1(&[0.0]), matrix(&[1e200]).view(), None, 1).unwrap()[0].1,
         1e200
     );
-    assert!(nearest(&[-f64::MAX], &matrix(&[f64::MAX]), None, 1).is_err());
+    assert!(
+        nearest(
+            ndarray::aview1(&[-f64::MAX]),
+            matrix(&[f64::MAX]).view(),
+            None,
+            1
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -129,7 +160,7 @@ fn stable_softmax_and_likelihood() {
     assert_eq!(p, [0.5, 0.5]);
     let (x, _) = toy();
     let labels = [0, 0, 1, 1];
-    let counts = neighbours::training_counts(&x, &labels, 2, &[1, 2]).unwrap();
+    let counts = neighbours::training_counts(x.view(), &labels, 2, &[1, 2]).unwrap();
     close(
         sampler::log_likelihood(&labels, &counts, &[1, 2], 2.0, 0, &mut Vec::new()),
         -4.0 * (1.0 + (-2.0_f64).exp()).ln(),
@@ -155,8 +186,8 @@ fn likelihood_lookup_matches_direct_exponentials() {
     let x = matrix(&[0.0, 0.0, 0.1, 1.0, 2.0, 4.0, 5.0, 9.0]);
     for labels in [vec![0; 8], vec![0, 1, 2, 3, 2, 1, 0, 3]] {
         let ks = [1, 2, 4, 7];
-        let counts = neighbours::counts(&x, &x, &labels, 4, &ks, true).unwrap();
-        let compact = neighbours::training_counts(&x, &labels, 4, &ks).unwrap();
+        let counts = neighbours::counts(x.view(), x.view(), &labels, 4, &ks, true).unwrap();
+        let compact = neighbours::training_counts(x.view(), &labels, 4, &ks).unwrap();
         let mut scratch = Vec::new();
         for beta in [0.0, f64::MIN_POSITIVE, 0.37, 7.0, 1e200, f64::MAX] {
             for j in [3, 0, 2, 1, 3] {
@@ -179,23 +210,31 @@ fn likelihood_lookup_matches_direct_exponentials() {
 
 #[test]
 fn neighbour_workspace_reuses_storage_and_resets_after_errors() {
-    let train = [[0.0], [0.0], [1.0], [3.0], [7.0], [10.0]];
+    let train = array![[0.0], [0.0], [1.0], [3.0], [7.0], [10.0]];
     let labels = [0, 1, 0, 1, 2, 2];
     let ks = [1, 3, 5];
-    let mut workspace = neighbours::Workspace::new(train.len(), 3);
+    let mut workspace = neighbours::Workspace::new(train.nrows(), 3);
     let mut counts = neighbours::Counts::<usize>::new(1, ks.len(), 3).unwrap();
     let counts_ptr = counts.data.as_ptr();
-    let distance_ptr = workspace.nearest(&[0.0], &train, None, 1).unwrap().as_ptr();
+    let distance_ptr = workspace
+        .nearest(ndarray::aview1(&[0.0]), train.view(), None, 1)
+        .unwrap()
+        .as_ptr();
     assert!(
         workspace
-            .nearest(&[-f64::MAX], &[[f64::MAX]], None, 1)
+            .nearest(
+                ndarray::aview1(&[-f64::MAX]),
+                array![[f64::MAX]].view(),
+                None,
+                1
+            )
             .is_err()
     );
-    for (i, point) in train.iter().enumerate() {
-        let neighbours = workspace.nearest(point, &train, Some(i), 5).unwrap();
+    for (i, point) in train.outer_iter().enumerate() {
+        let neighbours = workspace.nearest(point, train.view(), Some(i), 5).unwrap();
         assert_eq!(neighbours.as_ptr(), distance_ptr);
         let mut expected: Vec<_> = train
-            .iter()
+            .outer_iter()
             .enumerate()
             .filter(|&(j, _)| j != i)
             .map(|(j, row)| (j, (point[0] - row[0]).abs()))
@@ -221,7 +260,10 @@ fn compact_count_widths_and_overflow_are_checked() {
     use neighbours::{Count, Counts, TrainingCounts};
 
     fn check_table<T: Count>(table: &mut Counts<T>, maximum: usize, bytes: usize) {
-        assert_eq!(size_of_val(table.data.as_slice()), 2 * 3 * 2 * bytes);
+        assert_eq!(
+            size_of_val(table.data.as_slice().unwrap()),
+            2 * 3 * 2 * bytes
+        );
         table.set(1, 2, &[maximum, 0]).unwrap();
         assert_eq!(table.get(1, 2)[0].as_usize(), maximum);
         assert_eq!(table.get(1, 2)[1].as_usize(), 0);
@@ -281,13 +323,18 @@ fn compact_count_widths_and_overflow_are_checked() {
 #[test]
 fn candidate_major_counts_match_exact_neighbours() {
     use neighbours::{Count, Counts, TrainingCounts};
-    fn check<T: Count>(table: &Counts<T>, train: &[[f64; 1]], labels: &[usize], ks: &[usize]) {
+    fn check<T: Count>(
+        table: &Counts<T>,
+        train: ArrayView2<'_, f64>,
+        labels: &[usize],
+        ks: &[usize],
+    ) {
         for (j, &k) in ks.iter().enumerate() {
             let block = table.for_k(j);
-            assert_eq!(block.len(), train.len() * table.nc);
-            for (i, point) in train.iter().enumerate() {
+            assert_eq!(block.len(), train.nrows() * table.nc);
+            for (i, point) in train.outer_iter().enumerate() {
                 let mut order: Vec<_> = train
-                    .iter()
+                    .outer_iter()
                     .enumerate()
                     .filter(|&(r, _)| r != i)
                     .map(|(r, row)| (r, (point[0] - row[0]).abs()))
@@ -310,16 +357,16 @@ fn candidate_major_counts_match_exact_neighbours() {
     }
     // Include duplicate points and exercise both sides of the u8 boundary using
     // actual leave-one-out searches, including counts greater than 255.
-    let train: Vec<_> = (0..258).map(|i| [(i / 2) as f64]).collect();
+    let train = Matrix::from_shape_fn((258, 1), |(i, _)| (i / 2) as f64);
     for labels in [
-        vec![0; train.len()],
-        (0..train.len()).map(|i| i % 3).collect(),
+        vec![0; train.nrows()],
+        (0..train.nrows()).map(|i| i % 3).collect(),
     ] {
         for ks in [vec![1, 3, 255], vec![1, 255, 256, 257]] {
-            let table = neighbours::training_counts(&train, &labels, 3, &ks).unwrap();
+            let table = neighbours::training_counts(train.view(), &labels, 3, &ks).unwrap();
             match &table {
-                TrainingCounts::U8(t) => check(t, &train, &labels, &ks),
-                TrainingCounts::U16(t) => check(t, &train, &labels, &ks),
+                TrainingCounts::U8(t) => check(t, train.view(), &labels, &ks),
+                TrainingCounts::U16(t) => check(t, train.view(), &labels, &ks),
                 _ => panic!("unexpected storage width"),
             }
         }
@@ -341,7 +388,7 @@ fn all_count_widths_preserve_likelihoods_and_seeded_chains() {
     let x = matrix(&[0.0, 0.0, 0.1, 1.0, 2.0, 4.0, 5.0, 9.0]);
     let labels = [0, 1, 2, 3, 2, 1, 0, 3];
     let ks = [1, 2, 4, 7];
-    let reference = neighbours::counts(&x, &x, &labels, 4, &ks, true).unwrap();
+    let reference = neighbours::counts(x.view(), x.view(), &labels, 4, &ks, true).unwrap();
     let tables = [
         TrainingCounts::U8(convert(&reference, &ks)),
         TrainingCounts::U16(convert(&reference, &ks)),
@@ -425,16 +472,16 @@ fn anomaly_histograms_match_expanded_draws() {
                 indices,
                 &[1, 2, 4, 5],
             );
-            let query = [[0.0], [1.0], [7.0]];
-            let summary = anomaly_score(&fit, &query, Some(1.0)).unwrap();
-            let full = anomaly_score_with_draws(&fit, &query, Some(1.0)).unwrap();
+            let query = array![[0.0], [1.0], [7.0]];
+            let summary = anomaly_score(&fit, query.view(), Some(1.0)).unwrap();
+            let full = anomaly_score_with_draws(&fit, query.view(), Some(1.0)).unwrap();
             assert!(summary.distance_draws.is_none());
             assert_eq!(summary.mean_distance, full.mean_distance);
             assert_eq!(summary.median_distance, full.median_distance);
             assert_eq!(summary.q025_distance, full.q025_distance);
             assert_eq!(summary.q975_distance, full.q975_distance);
             assert_eq!(summary.p_gt_threshold, full.p_gt_threshold);
-            for (i, point) in query.iter().enumerate() {
+            for (i, point) in query.outer_iter().enumerate() {
                 let mut distances: Vec<_> = xs.iter().map(|x| (x - point[0]).abs()).collect();
                 distances.sort_by(f64::total_cmp);
                 let draws: Vec<_> = indices
@@ -442,7 +489,7 @@ fn anomaly_histograms_match_expanded_draws() {
                     .map(|&j| distances[fit.k_values[j] - 1])
                     .collect();
                 for (s, &distance) in draws.iter().enumerate() {
-                    assert_eq!(full.distance_draws.as_ref().unwrap()[s][i], distance);
+                    assert_eq!(full.distance_draws.as_ref().unwrap()[[s, i]], distance);
                 }
                 let expected = summarize(&draws);
                 assert!(summary.mean_distance[i].is_finite());
@@ -539,26 +586,26 @@ fn prediction_intervals_match_sorting_for_many_draws() {
             &indices,
             &[1, 2, 4],
         );
-        let query = [[0.1], [2.0], [4.1], [8.0], [10.0]];
-        let full = predict_proba_with_draws(&fit, &query).unwrap();
-        let summary = predict_proba(&fit, &query).unwrap();
-        let classes = predict_class(&fit, &query).unwrap();
+        let query = array![[0.1], [2.0], [4.1], [8.0], [10.0]];
+        let full = predict_proba_with_draws(&fit, query.view()).unwrap();
+        let summary = predict_proba(&fit, query.view()).unwrap();
+        let classes = predict_class(&fit, query.view()).unwrap();
         assert_eq!(summary.p_lo, full.p_lo);
         assert_eq!(summary.p_hi, full.p_hi);
         assert_eq!(classes.p_lo, full.p_lo);
         assert_eq!(classes.p_hi, full.p_hi);
         assert_eq!(
-            predict_proba_mean(&fit, &query).unwrap().p_mean,
+            predict_proba_mean(&fit, query.view()).unwrap().p_mean,
             full.p_mean
         );
         let draws = full.p_draws.as_ref().unwrap();
-        for i in 0..query.len() {
+        for i in 0..query.nrows() {
             for m in 0..fit.classes.len() {
-                let values: Vec<_> = draws.iter().map(|draw| draw[i][m]).collect();
+                let values: Vec<_> = draws.outer_iter().map(|draw| draw[[i, m]]).collect();
                 let expected = summarize(&values);
-                assert_eq!(full.p_mean[i][m], expected.mean);
-                assert_eq!(full.p_lo[i][m].to_bits(), expected.q025.to_bits());
-                assert_eq!(full.p_hi[i][m].to_bits(), expected.q975.to_bits());
+                assert_eq!(full.p_mean[[i, m]], expected.mean);
+                assert_eq!(full.p_lo[[i, m]].to_bits(), expected.q025.to_bits());
+                assert_eq!(full.p_hi[[i, m]].to_bits(), expected.q975.to_bits());
             }
         }
         // Selection must reorder only scratch storage, never retained draws.
@@ -571,8 +618,8 @@ fn prediction_intervals_match_sorting_for_many_draws() {
                 &[1, 2, 4],
             );
             assert_eq!(
-                draws[s],
-                predict_proba_mean(&one_draw, &query).unwrap().p_mean
+                draws.index_axis(Axis(0), s),
+                predict_proba_mean(&one_draw, query.view()).unwrap().p_mean
             );
         }
     }
@@ -581,21 +628,21 @@ fn prediction_intervals_match_sorting_for_many_draws() {
 #[test]
 fn deterministic_predictions_and_quantiles() {
     let fit = fake(&[0.0, 4.0], &["a", "b"], &[0.0, 2.0], &[0, 0], &[1]);
-    let pred = predict_proba_with_draws(&fit, &matrix(&[1.0, 3.0])).unwrap();
+    let pred = predict_proba_with_draws(&fit, matrix(&[1.0, 3.0]).view()).unwrap();
     let p = 1.0 / (1.0 + (-2.0_f64).exp());
     assert_eq!(pred.classes, ["a", "b"]);
     let draws = pred.p_draws.as_ref().unwrap();
-    assert_eq!(draws.len(), 2);
-    close(pred.p_mean[0][0], (0.5 + p) / 2.0);
-    close(pred.p_lo[0][0], 0.5 * 0.975 + p * 0.025);
-    close(pred.p_hi[0][0], 0.5 * 0.025 + p * 0.975);
-    close(pred.p_mean[0][0], pred.p_mean[1][1]);
-    for draw in draws {
-        for row in draw {
+    assert_eq!(draws.len_of(Axis(0)), 2);
+    close(pred.p_mean[[0, 0]], (0.5 + p) / 2.0);
+    close(pred.p_lo[[0, 0]], 0.5 * 0.975 + p * 0.025);
+    close(pred.p_hi[[0, 0]], 0.5 * 0.025 + p * 0.975);
+    close(pred.p_mean[[0, 0]], pred.p_mean[[1, 1]]);
+    for draw in draws.outer_iter() {
+        for row in draw.outer_iter() {
             close(row.iter().sum(), 1.0);
         }
     }
-    let cls = predict_class(&fit, &matrix(&[1.0, 3.0])).unwrap();
+    let cls = predict_class(&fit, matrix(&[1.0, 3.0]).view()).unwrap();
     assert_eq!(cls.yhat, ["a", "b"]);
     assert_eq!(cls.yhat_encoded, [0, 1]);
 }
@@ -603,8 +650,8 @@ fn deterministic_predictions_and_quantiles() {
 #[test]
 fn zero_beta_and_tied_predictions() {
     let fit = fake(&[0.0, 4.0], &["b", "a"], &[0.0], &[0], &[1]);
-    let pred = predict_class(&fit, &matrix(&[0.0, 2.0, 4.0])).unwrap();
-    assert_eq!(pred.p_mean, vec![vec![0.5, 0.5]; 3]);
+    let pred = predict_class(&fit, matrix(&[0.0, 2.0, 4.0]).view()).unwrap();
+    assert_eq!(pred.p_mean, Matrix::from_elem((3, 2), 0.5));
     assert_eq!(pred.yhat, ["a", "a", "a"]);
 }
 
@@ -613,9 +660,9 @@ fn three_classes_and_integer_labels() {
     let fit = fake(&[0.0, 5.0, 10.0], &[30, 10, 20], &[10.0], &[0], &[1]);
     assert_eq!(fit.classes(), [10, 20, 30]);
     assert_eq!(fit.y_train(), [2, 0, 1]);
-    let pred = predict_class(&fit, &matrix(&[-1.0, 5.0, 11.0])).unwrap();
+    let pred = predict_class(&fit, matrix(&[-1.0, 5.0, 11.0]).view()).unwrap();
     assert_eq!(pred.yhat, [30, 10, 20]);
-    for row in pred.p_mean {
+    for row in pred.p_mean.outer_iter() {
         close(row.iter().sum(), 1.0);
     }
 }
@@ -629,8 +676,8 @@ fn imbalanced_classes() {
         &[0],
         &[1],
     );
-    let pred = predict_proba(&fit, &matrix(&[0.15, 3.9])).unwrap();
-    assert!(pred.p_mean[0][0] > 0.9 && pred.p_mean[1][1] > 0.9);
+    let pred = predict_proba(&fit, matrix(&[0.15, 3.9]).view()).unwrap();
+    assert!(pred.p_mean[[0, 0]] > 0.9 && pred.p_mean[[1, 1]] > 0.9);
 }
 
 #[test]
@@ -650,26 +697,26 @@ fn posterior_summaries_and_anomaly_scores() {
     close(summary.median, 1.0);
     close(summary.q025, 0.05);
     close(summary.q975, 1.95);
-    let anomaly = anomaly_score_with_draws(&fit, &matrix(&[0.5, 6.0]), Some(1.0)).unwrap();
+    let anomaly = anomaly_score_with_draws(&fit, matrix(&[0.5, 6.0]).view(), Some(1.0)).unwrap();
     assert_eq!(
         anomaly.distance_draws.unwrap(),
-        [vec![0.5, 2.0], vec![1.5, 4.0], vec![0.5, 2.0]]
+        array![[0.5, 2.0], [1.5, 4.0], [0.5, 2.0]]
     );
     close(anomaly.mean_distance[0], 2.5 / 3.0);
     close(anomaly.q025_distance[0], 0.5);
     close(anomaly.q975_distance[0], 1.45);
     assert_eq!(anomaly.p_gt_threshold.unwrap(), [1.0 / 3.0, 1.0]);
     assert!(
-        anomaly_score(&fit, &matrix(&[1.0]), None)
+        anomaly_score(&fit, matrix(&[1.0]).view(), None)
             .unwrap()
             .p_gt_threshold
             .is_none()
     );
     // Querying training data includes self; threshold uses strict >.
-    let at_training = anomaly_score_with_draws(&fit, &matrix(&[0.0]), Some(0.0)).unwrap();
+    let at_training = anomaly_score_with_draws(&fit, matrix(&[0.0]).view(), Some(0.0)).unwrap();
     assert_eq!(
         at_training.distance_draws.unwrap(),
-        [vec![0.0], vec![2.0], vec![0.0]]
+        array![[0.0], [2.0], [0.0]]
     );
     assert_eq!(at_training.p_gt_threshold.unwrap(), [1.0 / 3.0]);
 }
@@ -678,21 +725,20 @@ fn posterior_summaries_and_anomaly_scores() {
 fn rejects_invalid_training_inputs() {
     let opt = options();
     for x in [
-        vec![],
-        vec![vec![]],
+        Matrix::zeros((0, 1)),
+        Matrix::zeros((1, 0)),
         matrix(&[1.0]),
         matrix(&[1.0, f64::INFINITY]),
         matrix(&[1.0, f64::NAN]),
-        vec![vec![1.0], vec![1.0, 2.0]],
     ] {
-        assert!(fit_bayesknn(&x, &[1, 2], &opt).is_err());
+        assert!(fit_bayesknn(x.view(), &[1, 2], &opt).is_err());
     }
-    assert!(fit_bayesknn(&matrix(&[1.0, 2.0]), &[1], &opt).is_err());
+    assert!(fit_bayesknn(matrix(&[1.0, 2.0]).view(), &[1], &opt).is_err());
     let (x, y) = toy();
     for ks in [vec![4], vec![usize::MAX]] {
         let opt = options().into_builder().k_values(ks).build().unwrap();
         assert!(matches!(
-            fit_bayesknn(&x, &y, &opt),
+            fit_bayesknn(x.view(), &y, &opt),
             Err(Error::InvalidKValues {
                 n_train: Some(4),
                 ..
@@ -731,13 +777,17 @@ fn rejects_invalid_training_inputs() {
 #[test]
 fn rejects_invalid_queries_and_priors() {
     let fit = fake(&[0.0, 4.0], &[1, 2], &[1.0], &[0], &[1]);
-    for x in [vec![], vec![vec![1.0, 2.0]], matrix(&[f64::NAN])] {
-        assert!(predict_proba(&fit, &x).is_err());
-        assert!(anomaly_score(&fit, &x, None).is_err());
+    for x in [
+        Matrix::zeros((0, 1)),
+        array![[1.0, 2.0]],
+        matrix(&[f64::NAN]),
+    ] {
+        assert!(predict_proba(&fit, x.view()).is_err());
+        assert!(anomaly_score(&fit, x.view(), None).is_err());
     }
     for t in [-1.0, f64::INFINITY, f64::NAN] {
         assert!(matches!(
-            anomaly_score(&fit, &matrix(&[0.0]), Some(t)),
+            anomaly_score(&fit, matrix(&[0.0]).view(), Some(t)),
             Err(Error::InvalidParameter {
                 parameter: "threshold",
                 ..
@@ -777,8 +827,8 @@ fn seeded_fit_and_candidate_normalization() {
         .k_values([2, 1, 2])
         .build()
         .unwrap();
-    let fit = fit_bayesknn(&x, &y, &opt).unwrap();
-    let repeat = fit_bayesknn(&x, &y, &opt).unwrap();
+    let fit = fit_bayesknn(x.view(), &y, &opt).unwrap();
+    let repeat = fit_bayesknn(x.view(), &y, &opt).unwrap();
     assert_eq!(fit.chain(), repeat.chain());
     assert_eq!(fit.k_values(), [1, 2]);
     assert_eq!(fit.chain().beta.len(), opt.nsamples());
@@ -786,9 +836,9 @@ fn seeded_fit_and_candidate_normalization() {
     assert!(fit.chain().k_idx.iter().all(|&j| j < 2));
     assert!(fit.diagnostics().ess_beta > 0.0);
     assert!(fit.diagnostics().rhat_beta.is_none());
-    let p = predict_proba(&fit, &matrix(&[0.1, 3.9])).unwrap();
-    assert!(p.p_mean[0][0] > 0.5);
-    close(p.p_mean[0][0], p.p_mean[1][1]);
+    let p = predict_proba(&fit, matrix(&[0.1, 3.9]).view()).unwrap();
+    assert!(p.p_mean[[0, 0]] > 0.5);
+    close(p.p_mean[[0, 0]], p.p_mean[[1, 1]]);
     assert!(
         fit.to_string()
             .starts_with("BayesKNNFit(n_train=4, n_features=1, n_classes=2, n_k=2, n_draws=100)")
@@ -799,7 +849,7 @@ fn seeded_fit_and_candidate_normalization() {
 fn burn_in_discards_exact_prefix() {
     let (x, y) = toy();
     let all = fit_bayesknn(
-        &x,
+        x.view(),
         &y,
         &options()
             .into_builder()
@@ -810,7 +860,7 @@ fn burn_in_discards_exact_prefix() {
     )
     .unwrap();
     let tail = fit_bayesknn(
-        &x,
+        x.view(),
         &y,
         &options()
             .into_builder()
@@ -833,7 +883,7 @@ fn multiple_chains_reproduce_across_thread_counts() {
             .num_threads(threads)
             .build()
             .unwrap()
-            .install(|| fit_bayesknn(&x, &y, &opt).unwrap())
+            .install(|| fit_bayesknn(x.view(), &y, &opt).unwrap())
     };
     let a = run(1);
     let b = run(3);
@@ -865,7 +915,7 @@ fn gamma_and_custom_bounded_prior() {
     }
     let (x, y) = toy();
     let gamma = fit_bayesknn(
-        &x,
+        x.view(),
         &y,
         &options()
             .into_builder()
@@ -879,7 +929,7 @@ fn gamma_and_custom_bounded_prior() {
     .unwrap();
     assert!(gamma.chain().beta.iter().all(|b| *b > 0.0 && b.is_finite()));
     let bounded = fit_bayesknn(
-        &x,
+        x.view(),
         &y,
         &options()
             .into_builder()
@@ -908,7 +958,7 @@ fn broken_prior_returns_error_without_hanging() {
     let (x, y) = toy();
     assert!(
         fit_bayesknn(
-            &x,
+            x.view(),
             &y,
             &options()
                 .into_builder()
@@ -1025,10 +1075,14 @@ fn fitted_diagnostics_preserve_chain_boundaries_and_draw_order() {
                 .discard_initial(7)
                 .build()
                 .unwrap();
-            let fit = fit_bayesknn(&x, &labels, &opt).unwrap();
-            let counts =
-                neighbours::training_counts(&x, fit.y_train(), fit.classes().len(), fit.k_values())
-                    .unwrap();
+            let fit = fit_bayesknn(x.view(), &labels, &opt).unwrap();
+            let counts = neighbours::training_counts(
+                x.view(),
+                fit.y_train(),
+                fit.classes().len(),
+                fit.k_values(),
+            )
+            .unwrap();
             let mut rng = StdRng::seed_from_u64(opt.seed().unwrap());
             let original: Vec<_> = (0..nchains)
                 .map(|_| {
@@ -1090,7 +1144,7 @@ fn fitted_diagnostics_preserve_chain_boundaries_and_draw_order() {
 fn single_class_and_minimal_fit() {
     let x = matrix(&[0.0, 1.0]);
     let fit = fit_bayesknn(
-        &x,
+        x.view(),
         &[7, 7],
         &FitOptions::builder()
             .nsamples(1)
@@ -1104,9 +1158,9 @@ fn single_class_and_minimal_fit() {
     assert_eq!(fit.k_values(), [1]);
     assert_eq!(fit.chain().beta.len(), 2);
     assert!(fit.diagnostics().rhat_beta.unwrap().is_nan());
-    let pred = predict_class(&fit, &matrix(&[5.0])).unwrap();
+    let pred = predict_class(&fit, matrix(&[5.0]).view()).unwrap();
     assert_eq!(pred.yhat, [7]);
-    assert_eq!(pred.p_mean, [vec![1.0]]);
+    assert_eq!(pred.p_mean, array![[1.0]]);
 }
 
 #[test]
@@ -1132,7 +1186,7 @@ fn sampler_matches_independent_numerical_posterior() {
     let expected_beta = beta_weight / total;
     let (x, y) = toy();
     let fit = fit_bayesknn(
-        &x,
+        x.view(),
         &y,
         &options()
             .into_builder()
@@ -1167,14 +1221,14 @@ fn matches_numerical_reference_outputs() {
         &[1, 2, 3],
     );
     let query = matrix(&[0.05, 3.95, 8.0]);
-    let pred = predict_proba_with_draws(&fit, &query).unwrap();
-    let anomaly = anomaly_score_with_draws(&fit, &query, Some(1.0)).unwrap();
+    let pred = predict_proba_with_draws(&fit, query.view()).unwrap();
+    let anomaly = anomaly_score_with_draws(&fit, query.view(), Some(1.0)).unwrap();
     let beta = posterior_beta_summary(&fit);
     let chains = vec![
         vec![0.5, 1.0, 3.0, 2.0, 4.5, 3.5, 2.5, 1.5],
         vec![1.5, 2.0, 1.0, 3.0, 2.5, 4.0, 3.5, 2.0],
     ];
-    let flatten = |m: &Matrix| m.iter().flatten().copied().collect::<Vec<_>>();
+    let flatten = |m: &Matrix| m.iter().copied().collect::<Vec<_>>();
     let expected: std::collections::BTreeMap<_, Vec<f64>> =
         include_str!("../tests/fixtures/posterior_reference.txt")
             .lines()
@@ -1190,12 +1244,7 @@ fn matches_numerical_reference_outputs() {
         ("p_hi", flatten(&pred.p_hi)),
         (
             "p_draws",
-            pred.p_draws
-                .as_ref()
-                .unwrap()
-                .iter()
-                .flat_map(flatten)
-                .collect(),
+            pred.p_draws.as_ref().unwrap().iter().copied().collect(),
         ),
         (
             "beta_summary",
@@ -1245,12 +1294,12 @@ fn prediction_modes_preserve_exact_summaries_and_draw_order() {
         // A single retained draw and a single class.
         fake(&[0.0, 1.0], &["a", "a"], &[0.7], &[0], &[1]),
     ];
-    let query = [[0.05], [2.95], [-1.0], [0.05]];
+    let query = array![[0.05], [2.95], [-1.0], [0.05]];
     for fit in fits {
-        let full = predict_proba_with_draws(&fit, &query).unwrap();
-        let summary = predict_proba(&fit, &query).unwrap();
-        let means = predict_proba_mean(&fit, &query).unwrap();
-        let classes = predict_class(&fit, &query).unwrap();
+        let full = predict_proba_with_draws(&fit, query.view()).unwrap();
+        let summary = predict_proba(&fit, query.view()).unwrap();
+        let means = predict_proba_mean(&fit, query.view()).unwrap();
+        let classes = predict_class(&fit, query.view()).unwrap();
         assert!(summary.p_draws.is_none());
         assert_eq!(summary.p_mean, full.p_mean);
         assert_eq!(summary.p_lo, full.p_lo);
@@ -1261,22 +1310,22 @@ fn prediction_modes_preserve_exact_summaries_and_draw_order() {
         assert_eq!(classes.p_lo, full.p_lo);
         assert_eq!(classes.p_hi, full.p_hi);
         let draws = full.p_draws.as_ref().unwrap();
-        assert_eq!(draws.len(), fit.chain.beta.len());
-        for (i, point) in query.iter().enumerate() {
-            let single = predict_proba_with_draws(&fit, std::slice::from_ref(point)).unwrap();
+        assert_eq!(draws.len_of(Axis(0)), fit.chain.beta.len());
+        for (i, point) in query.outer_iter().enumerate() {
+            let single = predict_proba_with_draws(&fit, point.insert_axis(Axis(0))).unwrap();
             let single_draws = single.p_draws.unwrap();
-            assert_eq!(full.p_mean[i], single.p_mean[0]);
-            assert_eq!(full.p_lo[i], single.p_lo[0]);
-            assert_eq!(full.p_hi[i], single.p_hi[0]);
-            for s in 0..draws.len() {
-                assert_eq!(draws[s][i], single_draws[s][0]);
+            assert_eq!(full.p_mean.row(i), single.p_mean.row(0));
+            assert_eq!(full.p_lo.row(i), single.p_lo.row(0));
+            assert_eq!(full.p_hi.row(i), single.p_hi.row(0));
+            for s in 0..draws.len_of(Axis(0)) {
+                assert_eq!(draws.slice(s![s, i, ..]), single_draws.slice(s![s, 0, ..]));
             }
             for m in 0..fit.classes.len() {
-                let values: Vec<_> = draws.iter().map(|draw| draw[i][m]).collect();
+                let values: Vec<_> = draws.outer_iter().map(|draw| draw[[i, m]]).collect();
                 let expected = summarize(&values);
-                assert_eq!(full.p_mean[i][m], expected.mean);
-                assert_eq!(full.p_lo[i][m], expected.q025);
-                assert_eq!(full.p_hi[i][m], expected.q975);
+                assert_eq!(full.p_mean[[i, m]], expected.mean);
+                assert_eq!(full.p_lo[[i, m]], expected.q025);
+                assert_eq!(full.p_hi[[i, m]], expected.q975);
             }
         }
     }
@@ -1286,27 +1335,29 @@ fn prediction_modes_preserve_exact_summaries_and_draw_order() {
 fn prediction_modes_reject_invalid_queries_consistently() {
     let fit = fake(&[0.0, 4.0], &[1, 2], &[1.0], &[0], &[1]);
     for query in [
-        vec![],
-        vec![vec![]],
-        vec![vec![1.0, 2.0]],
-        vec![vec![1.0], vec![f64::NAN]],
-        vec![vec![1.0], vec![1.0, 2.0]],
+        Matrix::zeros((0, 1)),
+        Matrix::zeros((1, 0)),
+        array![[1.0, 2.0]],
+        array![[1.0], [f64::NAN]],
     ] {
-        let expected = predict_proba(&fit, &query).unwrap_err();
-        assert_eq!(predict_proba_mean(&fit, &query).unwrap_err(), expected);
+        let expected = predict_proba(&fit, query.view()).unwrap_err();
         assert_eq!(
-            predict_proba_with_draws(&fit, &query).unwrap_err(),
+            predict_proba_mean(&fit, query.view()).unwrap_err(),
             expected
         );
-        assert_eq!(predict_class(&fit, &query).unwrap_err(), expected);
+        assert_eq!(
+            predict_proba_with_draws(&fit, query.view()).unwrap_err(),
+            expected
+        );
+        assert_eq!(predict_class(&fit, query.view()).unwrap_err(), expected);
     }
     let extreme = fake(&[-f64::MAX, 0.0], &[1, 2], &[1.0], &[0], &[1]);
     assert!(matches!(
-        predict_proba_mean(&extreme, &[[f64::MAX]]),
+        predict_proba_mean(&extreme, array![[f64::MAX]].view()),
         Err(Error::NumericalOverflow { .. })
     ));
     assert!(matches!(
-        predict_proba_with_draws(&extreme, &[[f64::MAX]]),
+        predict_proba_with_draws(&extreme, array![[f64::MAX]].view()),
         Err(Error::NumericalOverflow { .. })
     ));
 }
